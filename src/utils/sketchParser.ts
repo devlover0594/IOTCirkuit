@@ -51,8 +51,19 @@ export function parseArduinoSketch(code: string): SketchParseResult {
 
   // 3. Determine MCU
   let mcuId = 'esp32-devkit';
-  if (upper.includes('ESP8266WIFI') || upper.includes('NODEMCU') || /\bD[0-8]\b/.test(upper)) {
+  if (
+    upper.includes('ESP32-C3') ||
+    upper.includes('ESP32C3') ||
+    upper.includes('SUPERMINI') ||
+    upper.includes('C3_MINI')
+  ) {
+    mcuId = 'esp32-c3-supermini';
+  } else if (upper.includes('WEMOS') || upper.includes('D1_MINI') || upper.includes('D1 MINI')) {
+    mcuId = 'wemos-d1-mini';
+  } else if (upper.includes('ESP8266WIFI') || upper.includes('NODEMCU') || /\bD[0-8]\b/.test(upper)) {
     mcuId = 'esp8266-nodemcu';
+  } else if (upper.includes('ARDUINO UNO') || /\bUNO\b/.test(upper)) {
+    mcuId = 'arduino-uno';
   } else if (
     upper.includes('WIFI.H') ||
     upper.includes('ESP32') ||
@@ -96,14 +107,73 @@ export function parseArduinoSketch(code: string): SketchParseResult {
     addComponent('dht22', found ? { DATA: found.pin } : undefined);
   }
 
+  const i2cPinsHint =
+    mcuId === 'arduino-nano' || mcuId === 'arduino-uno'
+      ? 'A4/A5'
+      : mcuId === 'esp32-c3-supermini'
+      ? '8/9'
+      : mcuId === 'esp8266-nodemcu' || mcuId === 'wemos-d1-mini'
+      ? 'D2/D1'
+      : '21/22';
+
   if (upper.includes('SSD1306') || upper.includes('U8G2') || upper.includes('DISPLAY.BEGIN')) {
-    extractedPins.push({ symbol: 'I2C Bus', pinValue: mcuId === 'arduino-nano' ? 'A4/A5' : '21/22', detectedRole: 'OLED 0.96" SSD1306 (SDA/SCL)' });
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'OLED 0.96" SSD1306 (SDA/SCL)' });
     addComponent('oled-ssd1306');
   }
 
   if (upper.includes('BME280') || upper.includes('BMP280')) {
-    extractedPins.push({ symbol: 'I2C Bus', pinValue: mcuId === 'arduino-nano' ? 'A4/A5' : '21/22', detectedRole: 'Sensor BME280/BMP280 (SDA/SCL)' });
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'Sensor BME280/BMP280 (SDA/SCL)' });
     addComponent('bme280');
+  }
+
+  if (upper.includes('DS3231') || upper.includes('RTCLIB') || upper.includes('RTC_DS3231')) {
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'Modul RTC DS3231 (SDA/SCL)' });
+    addComponent('rtc-ds3231');
+  }
+
+  if (upper.includes('INA219') || upper.includes('ADAFRUIT_INA219')) {
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'Sensor Arus & Daya INA219 (SDA/SCL)' });
+    addComponent('sensor-ina219');
+  }
+
+  if (upper.includes('ADS1115') || upper.includes('ADS1X15')) {
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'ADC 16-Bit ADS1115 (SDA/SCL)' });
+    addComponent('sensor-ads1115');
+  }
+
+  if (upper.includes('PCA9685') || upper.includes('PWM_SERVO')) {
+    extractedPins.push({ symbol: 'I2C Bus', pinValue: i2cPinsHint, detectedRole: 'Driver Servo 16-CH PCA9685 (SDA/SCL)' });
+    addComponent('driver-pca9685');
+  }
+
+  if (upper.includes('DFPLAYER') || upper.includes('DFROBOTDFPLAYER')) {
+    extractedPins.push({ symbol: 'UART MP3', pinValue: 'RX/TX', detectedRole: 'DFPlayer Mini MP3 Audio' });
+    addComponent('audio-dfplayer');
+  }
+
+  if (upper.includes('MAX485') || upper.includes('MODBUS') || upper.includes('RS485')) {
+    addComponent('comm-max485');
+  }
+
+  if (upper.includes('MFRC522') || upper.includes('RC522') || upper.includes('RFID')) {
+    addComponent('comm-rfid-rc522');
+  }
+
+  if (upper.includes('TP4056')) addComponent('charger-tp4056');
+  if (upper.includes('MP1584')) addComponent('buck-mp1584');
+  if (upper.includes('XL6009')) addComponent('boost-xl6009');
+  if (upper.includes('LM2596')) addComponent('buck-lm2596');
+  if (upper.includes('MT3608')) addComponent('boost-mt3608');
+
+  if (upper.includes('SD.H') || upper.includes('SDFAT') || upper.includes('MICROSD')) {
+    const sdCs = findPinByKeywords(['SD_CS', 'CS_PIN', 'CHIPSELECT']);
+    if (sdCs) {
+      usedSymbols.add(sdCs.key);
+      extractedPins.push({ symbol: sdCs.key, pinValue: sdCs.pin, detectedRole: 'MicroSD Card (CS)' });
+    } else {
+      extractedPins.push({ symbol: 'SPI Bus', pinValue: mcuId.startsWith('arduino') ? 'D10-D13' : 'SPI', detectedRole: 'MicroSD Card Logger' });
+    }
+    addComponent('sd-card-spi', sdCs ? { CS: sdCs.pin } : undefined);
   }
 
   if (upper.includes('DALLASTEMPERATURE') || upper.includes('ONEWIRE') || upper.includes('DS18B20')) {
@@ -194,6 +264,22 @@ export function parseArduinoSketch(code: string): SketchParseResult {
     addComponent('buzzer-5v', { SIG: buzzer.pin });
   }
 
+  const motor = findPinByKeywords(['PWMA', 'MOTOR', 'AIN1', 'TB6612']);
+  if (motor && !usedSymbols.has(motor.key)) {
+    usedSymbols.add(motor.key);
+    extractedPins.push({ symbol: motor.key, pinValue: motor.pin, detectedRole: 'Driver Motor TB6612 (PWMA)' });
+    addComponent('driver-tb6612', { PWMA: motor.pin });
+  } else if (upper.includes('TB6612')) {
+    addComponent('driver-tb6612');
+  }
+
+  const pot = findPinByKeywords(['POT', 'TRIMPOT', 'KNOB']);
+  if (pot && !usedSymbols.has(pot.key)) {
+    usedSymbols.add(pot.key);
+    extractedPins.push({ symbol: pot.key, pinValue: pot.pin, detectedRole: 'Trimpot 10kΩ (ADC)' });
+    addComponent('pot-trimpot', { WIPER: pot.pin });
+  }
+
   // 6. Match Buttons & LEDs
   for (const [k, v] of symbolMap.entries()) {
     if (usedSymbols.has(k)) continue;
@@ -230,20 +316,24 @@ export function generateSketchFromBoard(
   }
 
   const lines: string[] = [];
-  const hasI2c = placed.some((p) => ['bme280', 'oled-ssd1306', 'jst-4p'].includes(p.defId));
+  const hasI2c = placed.some((p) => ['bme280', 'oled-ssd1306', 'rtc-ds3231', 'jst-4p'].includes(p.defId));
   const hasDht = placed.some((p) => p.defId === 'dht22');
   const hasOled = placed.some((p) => p.defId === 'oled-ssd1306');
   const hasBme = placed.some((p) => p.defId === 'bme280');
+  const hasRtc = placed.some((p) => p.defId === 'rtc-ds3231');
+  const hasSd = placed.some((p) => p.defId === 'sd-card-spi');
 
-  if (mcu.defId === 'esp32-devkit') {
+  if (mcu.defId === 'esp32-devkit' || mcu.defId === 'esp32-c3-supermini') {
     lines.push('#include <WiFi.h>');
-  } else if (mcu.defId === 'esp8266-nodemcu') {
+  } else if (mcu.defId === 'esp8266-nodemcu' || mcu.defId === 'wemos-d1-mini') {
     lines.push('#include <ESP8266WiFi.h>');
   }
   if (hasI2c) lines.push('#include <Wire.h>');
+  if (hasSd) lines.push('#include <SPI.h>\n#include <SD.h>');
   if (hasDht) lines.push('#include <DHT.h>');
   if (hasOled) lines.push('#include <Adafruit_SSD1306.h>');
   if (hasBme) lines.push('#include <Adafruit_BME280.h>');
+  if (hasRtc) lines.push('#include <RTClib.h>');
 
   lines.push('');
   lines.push('// Definisi Pin Otomatis dari Tata Letak PCB');
@@ -277,7 +367,13 @@ export function generateSketchFromBoard(
   lines.push('void setup() {');
   lines.push('  Serial.begin(115200);');
   if (hasI2c) {
-    lines.push(mcu.defId === 'esp32-devkit' ? '  Wire.begin(21, 22);' : '  Wire.begin();');
+    lines.push(
+      mcu.defId === 'esp32-devkit'
+        ? '  Wire.begin(21, 22);'
+        : mcu.defId === 'esp32-c3-supermini'
+        ? '  Wire.begin(8, 9);'
+        : '  Wire.begin();'
+    );
   }
   setupLines.forEach((l) => lines.push(l));
   lines.push('}');

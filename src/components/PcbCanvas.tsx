@@ -849,6 +849,18 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 Silkscreen
               </button>
 
+              <button
+                onClick={() => onUpdateConfig({ groundPlane: !config.groundPlane })}
+                title="Tambahkan / sembunyikan plat ground (copper pour) di sekeliling PCB"
+                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  config.groundPlane
+                    ? 'bg-sky-500/15 border-sky-500/45 text-sky-300 font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-400'
+                }`}
+              >
+                Plat Ground
+              </button>
+
               {selectedUid && (
                 <button
                   onClick={() => onRotateComponent(selectedUid)}
@@ -928,6 +940,17 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 }`}
               >
                 Titik Bor
+              </button>
+              <button
+                onClick={() => onUpdateConfig({ groundPlane: !config.groundPlane })}
+                title="Sertakan plat ground (copper pour) pada hasil cetak toner"
+                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  config.groundPlane
+                    ? 'bg-sky-500/15 border-sky-500/45 text-sky-300 font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-400'
+                }`}
+              >
+                Plat Ground
               </button>
               <button
                 onClick={handleDownloadTonerSvg}
@@ -1159,6 +1182,124 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                           </g>
                         ))}
 
+                        {/* Perimeter Ground Pour (Plat Ground) with Isolation Clearance & Thermal Reliefs */}
+                        {config.groundPlane && (() => {
+                          const maskId = `toner-gnd-mask-${layer.replace('.', '')}`;
+                          const smdLayer: 'F.Cu' | 'B.Cu' =
+                            config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+                          const clr = 0.5;
+                          return (
+                            <g>
+                              <defs>
+                                <mask id={maskId}>
+                                  <rect
+                                    x={offsetX + 1.1}
+                                    y={offsetY + 1.1}
+                                    width={Math.max(1, config.widthMm - 2.2)}
+                                    height={Math.max(1, config.heightMm - 2.2)}
+                                    rx={0.9}
+                                    fill="#ffffff"
+                                  />
+                                  {layerTraces
+                                    .filter((t) => t.netType !== 'gnd' && t.points.length >= 2)
+                                    .map((tr) => {
+                                      const d = tr.points
+                                        .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${tx(pt.x)} ${ty(pt.y)}`)
+                                        .join(' ');
+                                      return (
+                                        <path
+                                          key={`tmask-${tr.id}`}
+                                          d={d}
+                                          fill="none"
+                                          stroke="#000000"
+                                          strokeWidth={tr.widthMm + clr * 2}
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                        />
+                                      );
+                                    })}
+                                  {routed.placed.map((comp) => {
+                                    const def = CATALOG_MAP[comp.defId];
+                                    if (!def) return null;
+                                    const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+                                    return def.pins.map((pin) => {
+                                      if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                      const pos = getPinWorldPos(comp, pin);
+                                      const px = tx(pos.x);
+                                      const py = ty(pos.y);
+                                      const rawW = pin.padW ?? pin.padMm;
+                                      const rawH = pin.padH ?? pin.padMm;
+                                      const pw = isRot90 ? rawH : rawW;
+                                      const ph = isRot90 ? rawW : rawH;
+                                      if (pin.type === 'gnd') {
+                                        const rClr = Math.max(pw, ph) / 2 + clr;
+                                        return (
+                                          <g key={`tgclr-${comp.uid}-${pin.id}`}>
+                                            <circle cx={px} cy={py} r={rClr} fill="#000000" />
+                                            <line x1={px - rClr - 0.3} y1={py} x2={px + rClr + 0.3} y2={py} stroke="#ffffff" strokeWidth={0.48} />
+                                            <line x1={px} y1={py - rClr - 0.3} x2={px} y2={py + rClr + 0.3} stroke="#ffffff" strokeWidth={0.48} />
+                                          </g>
+                                        );
+                                      }
+                                      if (pin.drillMm === 0 || pin.padShape === 'rect') {
+                                        return (
+                                          <rect
+                                            key={`tpclr-${comp.uid}-${pin.id}`}
+                                            x={px - pw / 2 - clr}
+                                            y={py - ph / 2 - clr}
+                                            width={pw + clr * 2}
+                                            height={ph + clr * 2}
+                                            rx={0.35}
+                                            fill="#000000"
+                                          />
+                                        );
+                                      }
+                                      return (
+                                        <circle
+                                          key={`tpclr-${comp.uid}-${pin.id}`}
+                                          cx={px}
+                                          cy={py}
+                                          r={pin.padMm / 2 + clr}
+                                          fill="#000000"
+                                        />
+                                      );
+                                    });
+                                  })}
+                                  {routed.vias
+                                    .filter((v) => v.netName !== 'GND')
+                                    .map((via) => (
+                                      <circle
+                                        key={`tvclr-${via.id}`}
+                                        cx={tx(via.xMm)}
+                                        cy={ty(via.yMm)}
+                                        r={via.padMm / 2 + clr}
+                                        fill="#000000"
+                                      />
+                                    ))}
+                                  {mountingHoles.map((mh, i) => (
+                                    <circle
+                                      key={`tmhclr-${i}`}
+                                      cx={tx(mh.x)}
+                                      cy={ty(mh.y)}
+                                      r={2.9}
+                                      fill="#000000"
+                                    />
+                                  ))}
+                                </mask>
+                              </defs>
+                              <rect
+                                x={offsetX + 1.1}
+                                y={offsetY + 1.1}
+                                width={Math.max(1, config.widthMm - 2.2)}
+                                height={Math.max(1, config.heightMm - 2.2)}
+                                rx={0.9}
+                                fill="#000000"
+                                mask={`url(#${maskId})`}
+                              />
+                            </g>
+                          );
+                        })()}
+
                         {/* Mounting Holes */}
                         {mountingHoles.map((mh, i) => {
                           const mx = tx(mh.x);
@@ -1191,14 +1332,49 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                           );
                         })}
 
-                        {/* Shared THT Component Pads */}
+                        {/* Layer-Aware Component Pads (THT on both sides; SMD only on smdLayer) */}
                         {routed.placed.map((comp) => {
                           const def = CATALOG_MAP[comp.defId];
                           if (!def) return null;
+                          const smdLayer: 'F.Cu' | 'B.Cu' =
+                            config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+                          const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+
                           return def.pins.map((pin) => {
+                            if (pin.drillMm === 0 && layer !== smdLayer) {
+                              return null;
+                            }
                             const pos = getPinWorldPos(comp, pin);
                             const px = tx(pos.x);
                             const py = ty(pos.y);
+
+                            if (pin.drillMm === 0 || pin.padShape === 'rect') {
+                              const rawW = pin.padW ?? pin.padMm;
+                              const rawH = pin.padH ?? pin.padMm;
+                              const pw = isRot90 ? rawH : rawW;
+                              const ph = isRot90 ? rawW : rawH;
+                              return (
+                                <g key={`tpad-${layer}-${comp.uid}-${pin.id}`}>
+                                  <rect
+                                    x={px - pw / 2}
+                                    y={py - ph / 2}
+                                    width={pw}
+                                    height={ph}
+                                    rx={Math.min(0.18, pw * 0.12, ph * 0.12)}
+                                    fill="#000000"
+                                  />
+                                  {config.showDrillGuides && pin.drillMm > 0 && (
+                                    <circle
+                                      cx={px}
+                                      cy={py}
+                                      r={Math.min(0.32, pin.drillMm * 0.35)}
+                                      fill="#ffffff"
+                                    />
+                                  )}
+                                </g>
+                              );
+                            }
+
                             return (
                               <g key={`tpad-${layer}-${comp.uid}-${pin.id}`}>
                                 <circle cx={px} cy={py} r={pin.padMm / 2} fill="#000000" />
@@ -1358,6 +1534,148 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   </g>
                 ))}
 
+                {/* Perimeter Ground Plane (Plat Ground / Copper Pour) in PCB View */}
+                {mode === 'pcb' && config.groundPlane && (() => {
+                  const layersToPour: Array<'B.Cu' | 'F.Cu'> =
+                    config.copperMode === '2-layer' ? ['B.Cu', 'F.Cu'] : ['B.Cu'];
+                  const smdLayer: 'F.Cu' | 'B.Cu' =
+                    config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+                  const clr = 0.5;
+
+                  return layersToPour.map((layer) => {
+                    if (
+                      config.copperMode === '2-layer' &&
+                      config.visibleLayer !== 'all' &&
+                      config.visibleLayer !== layer
+                    ) {
+                      return null;
+                    }
+                    const maskId = `pcb-gnd-mask-${layer.replace('.', '')}`;
+                    const layerTraces = routed.traces.filter((t) => t.layer === layer);
+
+                    return (
+                      <g key={`gnd-pour-${layer}`} pointerEvents="none">
+                        <defs>
+                          <mask id={maskId}>
+                            <rect
+                              x={1.1}
+                              y={1.1}
+                              width={Math.max(1, config.widthMm - 2.2)}
+                              height={Math.max(1, config.heightMm - 2.2)}
+                              rx={0.9}
+                              fill="#ffffff"
+                            />
+                            {layerTraces
+                              .filter((t) => t.netType !== 'gnd' && t.points.length >= 2)
+                              .map((tr) => {
+                                const d = tr.points
+                                  .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`)
+                                  .join(' ');
+                                return (
+                                  <path
+                                    key={`pmask-${tr.id}`}
+                                    d={d}
+                                    fill="none"
+                                    stroke="#000000"
+                                    strokeWidth={tr.widthMm + clr * 2}
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                );
+                              })}
+                            {routed.placed.map((comp) => {
+                              const def = CATALOG_MAP[comp.defId];
+                              if (!def) return null;
+                              const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+                              return def.pins.map((pin) => {
+                                if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                const pos = getPinWorldPos(comp, pin);
+                                const rawW = pin.padW ?? pin.padMm;
+                                const rawH = pin.padH ?? pin.padMm;
+                                const pw = isRot90 ? rawH : rawW;
+                                const ph = isRot90 ? rawW : rawH;
+                                if (pin.type === 'gnd') {
+                                  const rClr = Math.max(pw, ph) / 2 + clr;
+                                  return (
+                                    <g key={`pgclr-${comp.uid}-${pin.id}`}>
+                                      <circle cx={pos.x} cy={pos.y} r={rClr} fill="#000000" />
+                                      <line x1={pos.x - rClr - 0.3} y1={pos.y} x2={pos.x + rClr + 0.3} y2={pos.y} stroke="#ffffff" strokeWidth={0.48} />
+                                      <line x1={pos.x} y1={pos.y - rClr - 0.3} x2={pos.x} y2={pos.y + rClr + 0.3} stroke="#ffffff" strokeWidth={0.48} />
+                                    </g>
+                                  );
+                                }
+                                if (pin.drillMm === 0 || pin.padShape === 'rect') {
+                                  return (
+                                    <rect
+                                      key={`ppclr-${comp.uid}-${pin.id}`}
+                                      x={pos.x - pw / 2 - clr}
+                                      y={pos.y - ph / 2 - clr}
+                                      width={pw + clr * 2}
+                                      height={ph + clr * 2}
+                                      rx={0.35}
+                                      fill="#000000"
+                                    />
+                                  );
+                                }
+                                return (
+                                  <circle
+                                    key={`ppclr-${comp.uid}-${pin.id}`}
+                                    cx={pos.x}
+                                    cy={pos.y}
+                                    r={pin.padMm / 2 + clr}
+                                    fill="#000000"
+                                  />
+                                );
+                              });
+                            })}
+                            {routed.vias
+                              .filter((v) => v.netName !== 'GND')
+                              .map((via) => (
+                                <circle
+                                  key={`pvclr-${via.id}`}
+                                  cx={via.xMm}
+                                  cy={via.yMm}
+                                  r={via.padMm / 2 + clr}
+                                  fill="#000000"
+                                />
+                              ))}
+                            {mountingHoles.map((mh, i) => (
+                              <circle
+                                key={`pmhclr-${i}`}
+                                cx={mh.x}
+                                cy={mh.y}
+                                r={2.9}
+                                fill="#000000"
+                              />
+                            ))}
+                          </mask>
+                        </defs>
+                        <rect
+                          x={1.1}
+                          y={1.1}
+                          width={Math.max(1, config.widthMm - 2.2)}
+                          height={Math.max(1, config.heightMm - 2.2)}
+                          rx={0.9}
+                          fill={layer === 'F.Cu' ? '#f97316' : '#0ea5e9'}
+                          opacity={layer === 'F.Cu' ? 0.13 : 0.22}
+                          mask={`url(#${maskId})`}
+                        />
+                        <rect
+                          x={1.1}
+                          y={1.1}
+                          width={Math.max(1, config.widthMm - 2.2)}
+                          height={Math.max(1, config.heightMm - 2.2)}
+                          rx={0.9}
+                          fill="none"
+                          stroke={layer === 'F.Cu' ? '#fb923c' : '#38bdf8'}
+                          strokeWidth={0.22}
+                          opacity={0.45}
+                        />
+                      </g>
+                    );
+                  });
+                })()}
+
                 {/* Copper Traces / Wiring Paths (B.Cu drawn underneath F.Cu, respecting visibleLayer filter in PCB mode) */}
                 <g>
                   {[...routed.traces]
@@ -1456,12 +1774,410 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   </g>
                 ))}
 
-                {/* Components: Silkscreen Outlines, Bodies, Pads, Drills, Pin Labels */}
+                {/* Components: Silkscreen Outlines, Schematic Symbols, THT/SMD Pads, Drills, Pin Labels */}
                 {routed.placed.map((comp) => {
                   const def = CATALOG_MAP[comp.defId];
                   if (!def) return null;
                   const dims = getRotatedDims(def, comp.rotation);
                   const isSelected = selectedUid === comp.uid;
+                  const isCompactPart = Boolean(def.symbolType);
+                  const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+                  const smdLayer: 'F.Cu' | 'B.Cu' =
+                    config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+
+                  const localSymbolTransform = (() => {
+                    switch (comp.rotation) {
+                      case 90:
+                        return `translate(${comp.xMm + def.heightMm}, ${comp.yMm}) rotate(90)`;
+                      case 180:
+                        return `translate(${comp.xMm + def.widthMm}, ${comp.yMm + def.heightMm}) rotate(180)`;
+                      case 270:
+                        return `translate(${comp.xMm}, ${comp.yMm + def.widthMm}) rotate(270)`;
+                      default:
+                        return `translate(${comp.xMm}, ${comp.yMm})`;
+                    }
+                  })();
+
+                  const renderSymbolArtwork = () => {
+                    const st = def.symbolType;
+                    if (!st) return null;
+                    const w = def.widthMm;
+                    const h = def.heightMm;
+                    const cx = w / 2;
+                    const cy = h / 2;
+                    const strokeCol = isSelected ? '#67e8f9' : '#f1f5f9';
+
+                    switch (st) {
+                      case 'jumper': {
+                        const p1 = def.pins[0];
+                        const p2 = def.pins[1];
+                        const span = Math.max(2, (p2?.dx ?? w - 1.5) - (p1?.dx ?? 1.5));
+                        const x1 = p1?.dx ?? 1.6;
+                        const x2 = p2?.dx ?? w - 1.6;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {/* Jumper wire bridge arch */}
+                            <path
+                              d={`M ${x1} ${cy} Q ${cx} ${cy - Math.min(2.2, span * 0.34)} ${x2} ${cy}`}
+                              fill="none"
+                              stroke={isSelected ? '#22d3ee' : '#f8fafc'}
+                              strokeWidth="0.48"
+                              strokeLinecap="round"
+                            />
+                            <line
+                              x1={x1}
+                              y1={cy}
+                              x2={x2}
+                              y2={cy}
+                              stroke={isSelected ? '#67e8f9' : '#94a3b8'}
+                              strokeWidth="0.22"
+                              strokeDasharray="0.7 0.45"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'resistor': {
+                        const isSmd = def.mountType === 'SMD';
+                        const bodyW = isSmd ? 2.4 : 5.4;
+                        const bodyH = isSmd ? 1.5 : 2.3;
+                        const p1x = def.pins[0]?.dx ?? 1.8;
+                        const p2x = def.pins[1]?.dx ?? w - 1.8;
+                        const bx = cx - bodyW / 2;
+                        const by = cy - bodyH / 2;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <line x1={p1x} y1={cy} x2={bx} y2={cy} stroke={strokeCol} strokeWidth="0.28" />
+                            <line x1={bx + bodyW} y1={cy} x2={p2x} y2={cy} stroke={strokeCol} strokeWidth="0.28" />
+                            <rect
+                              x={bx}
+                              y={by}
+                              width={bodyW}
+                              height={bodyH}
+                              rx={0.25}
+                              fill={isSmd ? '#1e293b' : 'rgba(59, 130, 246, 0.25)'}
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            {/* Zigzag inside body */}
+                            <path
+                              d={`M ${bx + 0.35} ${cy} L ${bx + bodyW * 0.22} ${cy - bodyH * 0.28} L ${bx + bodyW * 0.4} ${cy + bodyH * 0.28} L ${bx + bodyW * 0.58} ${cy - bodyH * 0.28} L ${bx + bodyW * 0.76} ${cy + bodyH * 0.28} L ${bx + bodyW - 0.35} ${cy}`}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.22"
+                              strokeLinejoin="round"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'elco': {
+                        const r = Math.min(w, h) * 0.34;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <circle
+                              cx={cx}
+                              cy={cy}
+                              r={r}
+                              fill="rgba(15, 23, 42, 0.55)"
+                              stroke={strokeCol}
+                              strokeWidth="0.3"
+                            />
+                            {/* Negative/Cathode half-moon band on right */}
+                            <path
+                              d={`M ${cx} ${cy - r} A ${r} ${r} 0 0 1 ${cx} ${cy + r} Z`}
+                              fill="rgba(226, 232, 240, 0.35)"
+                            />
+                            {/* + polarity sign on positive left */}
+                            <line x1={cx - r * 0.55} y1={cy - 0.6} x2={cx - r * 0.55} y2={cy + 0.6} stroke={strokeCol} strokeWidth="0.26" />
+                            <line x1={cx - r * 0.55 - 0.6} y1={cy} x2={cx - r * 0.55 + 0.6} y2={cy} stroke={strokeCol} strokeWidth="0.26" />
+                          </g>
+                        );
+                      }
+                      case 'diode':
+                      case 'led': {
+                        const p1x = def.pins[0]?.dx ?? 1.9;
+                        const p2x = def.pins[1]?.dx ?? w - 1.9;
+                        const triHalf = def.mountType === 'SMD' ? 0.78 : 1.15;
+                        const triW = def.mountType === 'SMD' ? 1.35 : 2.1;
+                        const xLeft = cx - triW / 2;
+                        const xRight = cx + triW / 2;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <line x1={p1x} y1={cy} x2={xLeft} y2={cy} stroke={strokeCol} strokeWidth="0.26" />
+                            <line x1={xRight} y1={cy} x2={p2x} y2={cy} stroke={strokeCol} strokeWidth="0.26" />
+                            {/* Anode -> Katoda triangle */}
+                            <polygon
+                              points={`${xLeft},${cy - triHalf} ${xLeft},${cy + triHalf} ${xRight},${cy}`}
+                              fill={st === 'led' ? 'rgba(34, 211, 238, 0.35)' : 'rgba(226, 232, 240, 0.25)'}
+                              stroke={strokeCol}
+                              strokeWidth="0.26"
+                              strokeLinejoin="round"
+                            />
+                            {/* Katoda bar */}
+                            <line
+                              x1={xRight}
+                              y1={cy - triHalf - 0.25}
+                              x2={xRight}
+                              y2={cy + triHalf + 0.25}
+                              stroke={strokeCol}
+                              strokeWidth="0.42"
+                            />
+                            {/* Emission rays for LED */}
+                            {st === 'led' && (
+                              <>
+                                <line x1={cx - 0.2} y1={cy - triHalf - 0.3} x2={cx + 0.7} y2={cy - triHalf - 1.1} stroke="#38bdf8" strokeWidth="0.22" />
+                                <line x1={cx + 0.7} y1={cy - triHalf - 0.1} x2={cx + 1.5} y2={cy - triHalf - 0.9} stroke="#38bdf8" strokeWidth="0.22" />
+                              </>
+                            )}
+                          </g>
+                        );
+                      }
+                      case 'transistor': {
+                        const isSmd = def.mountType === 'SMD';
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {isSmd ? (
+                              <rect
+                                x={cx - 1.4}
+                                y={cy - 0.9}
+                                width={2.8}
+                                height={1.8}
+                                rx={0.2}
+                                fill="rgba(30, 41, 59, 0.7)"
+                                stroke={strokeCol}
+                                strokeWidth="0.24"
+                              />
+                            ) : (
+                              /* Classic TO-92 D-outline */
+                              <path
+                                d={`M ${cx - 2.3} ${cy - 1.2} L ${cx + 2.3} ${cy - 1.2} A 2.3 2.3 0 0 1 ${cx - 2.3} ${cy - 1.2} Z`}
+                                fill="rgba(30, 41, 59, 0.55)"
+                                stroke={strokeCol}
+                                strokeWidth="0.26"
+                              />
+                            )}
+                            {/* BJT schematic bar */}
+                            <line x1={cx - 0.7} y1={cy - 0.65} x2={cx - 0.7} y2={cy + 0.65} stroke={strokeCol} strokeWidth="0.32" />
+                            <line x1={cx - 0.7} y1={cy - 0.3} x2={cx + 0.75} y2={cy - 0.8} stroke={strokeCol} strokeWidth="0.22" />
+                            <line x1={cx - 0.7} y1={cy + 0.3} x2={cx + 0.75} y2={cy + 0.8} stroke={strokeCol} strokeWidth="0.22" />
+                          </g>
+                        );
+                      }
+                      case 'mosfet': {
+                        const isSmd = def.mountType === 'SMD';
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {!isSmd && (
+                              <rect
+                                x={1.4}
+                                y={1.1}
+                                width={w - 2.8}
+                                height={2.2}
+                                rx={0.25}
+                                fill="rgba(148, 163, 184, 0.35)"
+                                stroke={strokeCol}
+                                strokeWidth="0.24"
+                              />
+                            )}
+                            <rect
+                              x={cx - 1.7}
+                              y={cy - 1.2}
+                              width={3.4}
+                              height={2.4}
+                              rx={0.25}
+                              fill="rgba(30, 41, 59, 0.6)"
+                              stroke={strokeCol}
+                              strokeWidth="0.24"
+                            />
+                            {/* MOSFET insulated gate + channel */}
+                            <line x1={cx - 0.8} y1={cy - 0.7} x2={cx - 0.8} y2={cy + 0.7} stroke={strokeCol} strokeWidth="0.28" />
+                            <line x1={cx - 0.2} y1={cy - 0.75} x2={cx - 0.2} y2={cy - 0.3} stroke={strokeCol} strokeWidth="0.26" />
+                            <line x1={cx - 0.2} y1={cy - 0.15} x2={cx - 0.2} y2={cy + 0.25} stroke={strokeCol} strokeWidth="0.26" />
+                            <line x1={cx - 0.2} y1={cy + 0.4} x2={cx - 0.2} y2={cy + 0.8} stroke={strokeCol} strokeWidth="0.26" />
+                          </g>
+                        );
+                      }
+                      case 'capacitor': {
+                        const p1x = def.pins[0]?.dx ?? 2.0;
+                        const p2x = def.pins[1]?.dx ?? w - 2.0;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <line x1={p1x} y1={cy} x2={cx - 0.45} y2={cy} stroke={strokeCol} strokeWidth="0.28" />
+                            <line x1={cx + 0.45} y1={cy} x2={p2x} y2={cy} stroke={strokeCol} strokeWidth="0.28" />
+                            <line x1={cx - 0.45} y1={cy - 1.0} x2={cx - 0.45} y2={cy + 1.0} stroke={strokeCol} strokeWidth="0.38" />
+                            <line x1={cx + 0.45} y1={cy - 1.0} x2={cx + 0.45} y2={cy + 1.0} stroke={strokeCol} strokeWidth="0.38" />
+                          </g>
+                        );
+                      }
+                      case 'regulator': {
+                        const isSmd = def.mountType === 'SMD';
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {!isSmd && (
+                              <rect
+                                x={1.4}
+                                y={1.1}
+                                width={w - 2.8}
+                                height={2.2}
+                                rx={0.25}
+                                fill="rgba(148, 163, 184, 0.35)"
+                                stroke={strokeCol}
+                                strokeWidth="0.24"
+                              />
+                            )}
+                            <rect
+                              x={cx - 2.6}
+                              y={cy - 1.3}
+                              width={5.2}
+                              height={2.6}
+                              rx={0.25}
+                              fill="rgba(30, 41, 59, 0.65)"
+                              stroke={strokeCol}
+                              strokeWidth="0.26"
+                            />
+                            <text
+                              x={cx}
+                              y={cy + 0.55}
+                              textAnchor="middle"
+                              fontSize="1.35"
+                              fontFamily="JetBrains Mono, monospace"
+                              fontWeight="700"
+                              fill={strokeCol}
+                            >
+                              REG
+                            </text>
+                          </g>
+                        );
+                      }
+                      case 'ic': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={cx - 2.3}
+                              y={1.2}
+                              width={4.6}
+                              height={h - 2.4}
+                              rx={0.35}
+                              fill="rgba(30, 41, 59, 0.65)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            {/* Pin 1 IC notch */}
+                            <path
+                              d={`M ${cx - 0.9} 1.2 A 0.9 0.9 0 0 0 ${cx + 0.9} 1.2`}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.26"
+                            />
+                            <circle cx={cx - 1.4} cy={2.4} r={0.32} fill={strokeCol} />
+                          </g>
+                        );
+                      }
+                      case 'potentiometer': {
+                        const r = Math.min(w, h) * 0.32;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <circle
+                              cx={cx}
+                              cy={cy}
+                              r={r}
+                              fill="rgba(30, 41, 59, 0.55)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            <line
+                              x1={cx}
+                              y1={cy}
+                              x2={cx + r * 0.65}
+                              y2={cy - r * 0.65}
+                              stroke="#22d3ee"
+                              strokeWidth="0.34"
+                              strokeLinecap="round"
+                            />
+                            <circle cx={cx} cy={cy} r={0.45} fill={strokeCol} />
+                          </g>
+                        );
+                      }
+                      case 'power_module': {
+                        const indSize = Math.min(w * 0.24, h * 0.45, 7.5);
+                        const potSize = Math.min(w * 0.16, h * 0.28, 4.5);
+                        return (
+                          <g transform={localSymbolTransform} opacity={0.55}>
+                            {/* Power inductor outline */}
+                            <rect
+                              x={cx - indSize * 0.55}
+                              y={2.2}
+                              width={indSize}
+                              height={indSize}
+                              rx={0.9}
+                              fill="rgba(30, 41, 59, 0.55)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            <circle
+                              cx={cx - indSize * 0.05}
+                              cy={2.2 + indSize / 2}
+                              r={indSize * 0.34}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.22"
+                            />
+                            {/* Voltage adjustment trimmer pot */}
+                            <rect
+                              x={w - potSize - 5.2}
+                              y={h - potSize - 2.0}
+                              width={potSize}
+                              height={potSize}
+                              rx={0.25}
+                              fill="rgba(14, 165, 233, 0.2)"
+                              stroke="#38bdf8"
+                              strokeWidth="0.24"
+                            />
+                            <circle
+                              cx={w - potSize / 2 - 5.2}
+                              cy={h - potSize / 2 - 2.0}
+                              r={potSize * 0.24}
+                              fill="none"
+                              stroke="#38bdf8"
+                              strokeWidth="0.2"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'charger_module': {
+                        return (
+                          <g transform={localSymbolTransform} opacity={0.6}>
+                            {/* USB Type-C / Micro-USB connector housing on left edge */}
+                            <rect
+                              x={-0.6}
+                              y={cy - 4.3}
+                              width={5.8}
+                              height={8.6}
+                              rx={0.6}
+                              fill="rgba(148, 163, 184, 0.25)"
+                              stroke={strokeCol}
+                              strokeWidth="0.3"
+                            />
+                            {/* TP4056 + DW01A IC outline */}
+                            <rect
+                              x={cx - 1.5}
+                              y={cy - 2.2}
+                              width={4.6}
+                              height={4.4}
+                              rx={0.3}
+                              fill="rgba(30, 41, 59, 0.65)"
+                              stroke={strokeCol}
+                              strokeWidth="0.24"
+                            />
+                          </g>
+                        );
+                      }
+                      default:
+                        return null;
+                    }
+                  };
+
+                  const isPowerModuleArt =
+                    def.symbolType === 'power_module' || def.symbolType === 'charger_module';
 
                   return (
                     <g
@@ -1480,48 +2196,96 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                             y={comp.yMm}
                             width={dims.widthMm}
                             height={dims.heightMm}
-                            rx="0.9"
+                            rx={isCompactPart && !isPowerModuleArt ? '0.6' : '0.9'}
                             fill={
                               isWiring
                                 ? 'rgba(30, 41, 59, 0.85)'
                                 : isSelected
                                 ? 'rgba(6, 182, 212, 0.14)'
+                                : def.symbolType === 'jumper'
+                                ? 'rgba(15, 23, 42, 0.16)'
                                 : 'rgba(15, 23, 42, 0.35)'
                             }
                             stroke={isSelected ? '#22d3ee' : isWiring ? '#64748b' : '#e2e8f0'}
-                            strokeWidth={isSelected ? 0.55 : 0.28}
+                            strokeWidth={isSelected ? 0.55 : 0.26}
+                            strokeDasharray={def.symbolType === 'jumper' ? '0.9 0.55' : undefined}
                           />
-                          <circle
-                            cx={comp.xMm + 1.5}
-                            cy={comp.yMm + 1.5}
-                            r={0.5}
-                            fill="#e2e8f0"
-                          />
-                          <text
-                            x={comp.xMm + dims.widthMm / 2}
-                            y={comp.yMm + dims.heightMm / 2 - 0.8}
-                            textAnchor="middle"
-                            fontSize="2.5"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, monospace"
-                            fill={isSelected ? '#67e8f9' : '#f8fafc'}
-                          >
-                            {comp.designator}
-                          </text>
-                          <text
-                            x={comp.xMm + dims.widthMm / 2}
-                            y={comp.yMm + dims.heightMm / 2 + 2.2}
-                            textAnchor="middle"
-                            fontSize="1.8"
-                            fontFamily="IBM Plex Sans, sans-serif"
-                            fill="#cbd5e1"
-                          >
-                            {comp.label}
-                          </text>
+
+                          {isCompactPart && !isPowerModuleArt ? (
+                            <>
+                              {renderSymbolArtwork()}
+                              <text
+                                x={comp.xMm + dims.widthMm / 2}
+                                y={comp.yMm - 0.65}
+                                textAnchor="middle"
+                                fontSize={dims.widthMm <= 9 ? '1.85' : '2.1'}
+                                fontWeight="700"
+                                fontFamily="JetBrains Mono, monospace"
+                                fill={isSelected ? '#67e8f9' : '#f8fafc'}
+                              >
+                                {comp.designator}
+                              </text>
+                              {(isWiring || isSelected || zoom >= 1.45) && (
+                                <text
+                                  x={comp.xMm + dims.widthMm / 2}
+                                  y={comp.yMm + dims.heightMm + 1.9}
+                                  textAnchor="middle"
+                                  fontSize="1.45"
+                                  fontFamily="IBM Plex Sans, sans-serif"
+                                  fill="#cbd5e1"
+                                >
+                                  {comp.label}
+                                </text>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {isPowerModuleArt ? (
+                                renderSymbolArtwork()
+                              ) : (
+                                <circle
+                                  cx={comp.xMm + 1.5}
+                                  cy={comp.yMm + 1.5}
+                                  r={0.5}
+                                  fill="#e2e8f0"
+                                />
+                              )}
+                              <text
+                                x={comp.xMm + dims.widthMm / 2}
+                                y={comp.yMm + dims.heightMm / 2 - 0.8}
+                                textAnchor="middle"
+                                fontSize={dims.widthMm <= 20 ? '2.0' : '2.5'}
+                                fontWeight="700"
+                                fontFamily="JetBrains Mono, monospace"
+                                fill={isSelected ? '#67e8f9' : '#f8fafc'}
+                              >
+                                {comp.designator}
+                              </text>
+                              <text
+                                x={comp.xMm + dims.widthMm / 2}
+                                y={comp.yMm + dims.heightMm / 2 + 2.0}
+                                textAnchor="middle"
+                                fontSize={dims.widthMm <= 20 ? '1.45' : '1.8'}
+                                fontFamily="IBM Plex Sans, sans-serif"
+                                fill="#cbd5e1"
+                              >
+                                {comp.label}
+                              </text>
+                            </>
+                          )}
                         </g>
                       )}
 
                       {def.pins.map((pin) => {
+                        if (
+                          pin.drillMm === 0 &&
+                          mode === 'pcb' &&
+                          config.copperMode === '2-layer' &&
+                          config.visibleLayer !== 'all' &&
+                          config.visibleLayer !== smdLayer
+                        ) {
+                          return null;
+                        }
                         const pos = getPinWorldPos(comp, pin);
                         const conn = routed.connections.find(
                           (c) =>
@@ -1537,6 +2301,11 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                             : pin.type === 'power_3v3'
                             ? '#fbbf24'
                             : '#e5b84b';
+                        const isSmdPad = pin.drillMm === 0 || pin.padShape === 'rect';
+                        const rawW = pin.padW ?? pin.padMm;
+                        const rawH = pin.padH ?? pin.padMm;
+                        const pw = (isRot90 ? rawH : rawW) * (isNetActive ? 1.25 : 1);
+                        const ph = (isRot90 ? rawW : rawH) * (isNetActive ? 1.25 : 1);
 
                         return (
                           <g
@@ -1544,21 +2313,34 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                             onMouseEnter={() => conn && setHoveredNet(conn.netName)}
                             onMouseLeave={() => setHoveredNet(null)}
                           >
-                            <circle
-                              cx={pos.x}
-                              cy={pos.y}
-                              r={isNetActive ? (pin.padMm / 2) * 1.35 : pin.padMm / 2}
-                              fill={isWiring ? padColor : '#e5b84b'}
-                              stroke={isNetActive ? '#ffffff' : '#78350f'}
-                              strokeWidth={isNetActive ? 0.28 : 0.12}
-                            />
+                            {isSmdPad ? (
+                              <rect
+                                x={pos.x - pw / 2}
+                                y={pos.y - ph / 2}
+                                width={pw}
+                                height={ph}
+                                rx={0.15}
+                                fill={isWiring ? padColor : '#e5b84b'}
+                                stroke={isNetActive ? '#ffffff' : '#78350f'}
+                                strokeWidth={isNetActive ? 0.25 : 0.12}
+                              />
+                            ) : (
+                              <circle
+                                cx={pos.x}
+                                cy={pos.y}
+                                r={isNetActive ? (pin.padMm / 2) * 1.35 : pin.padMm / 2}
+                                fill={isWiring ? padColor : '#e5b84b'}
+                                stroke={isNetActive ? '#ffffff' : '#78350f'}
+                                strokeWidth={isNetActive ? 0.28 : 0.12}
+                              />
+                            )}
                             {pin.drillMm > 0 && (
                               <circle cx={pos.x} cy={pos.y} r={pin.drillMm / 2} fill="#090d14" />
                             )}
                             {(isWiring || isSelected || zoom >= 1.35) && (
                               <text
                                 x={pos.x}
-                                y={pos.y - pin.padMm / 2 - 0.55}
+                                y={pos.y - (isSmdPad ? ph / 2 : pin.padMm / 2) - 0.55}
                                 textAnchor="middle"
                                 fontSize="1.35"
                                 fontFamily="JetBrains Mono, monospace"
@@ -1718,17 +2500,23 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   </g>
                 )}
 
-                {/* Live DRC Trace Crossing Conflict Markers */}
+                {/* Live DRC Trace & Hole Conflict Markers */}
                 {mode === 'pcb' &&
                   conflicts.map((conf) => (
                     <g key={conf.id} className="no-print" pointerEvents="none">
+                      <title>{conf.label ?? `${conf.netA} × ${conf.netB}`}</title>
                       <circle
                         cx={conf.xMm}
                         cy={conf.yMm}
-                        r={2.1}
-                        fill="rgba(244, 63, 94, 0.22)"
-                        stroke="#fb7185"
-                        strokeWidth={0.35}
+                        r={conf.kind === 'hole' ? 2.35 : 2.1}
+                        fill={
+                          conf.kind === 'hole'
+                            ? 'rgba(239, 68, 68, 0.28)'
+                            : 'rgba(244, 63, 94, 0.22)'
+                        }
+                        stroke={conf.kind === 'hole' ? '#ef4444' : '#fb7185'}
+                        strokeWidth={0.4}
+                        strokeDasharray={conf.kind === 'hole' ? '0.8 0.5' : undefined}
                       />
                       <line
                         x1={conf.xMm - 1.0}

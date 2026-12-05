@@ -28,18 +28,26 @@ export function generateMermaidScript(
   lines.push('');
 
   const mcus = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'mcu');
+  const powers = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'power');
   const connectors = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'connector');
   const sensors = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'sensor');
   const tactiles = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'tactile');
   const actuators = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'actuator');
+  const passives = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'passive');
+  const jumpers = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'jumper');
 
   // Power & Connector Subgraph
-  if (connectors.length > 0) {
-    lines.push('  subgraph PWR["Catu Daya & Konektor"]');
+  if (connectors.length > 0 || powers.length > 0) {
+    lines.push('  subgraph PWR["Catu Daya, Buck/Boost & Charger"]');
     for (const c of connectors) {
       const def = CATALOG_MAP[c.defId];
       const id = sanitizeId(c.designator);
       lines.push(`    ${id}["${escapeLabel(`${c.designator}: ${def?.shortName ?? c.label}`)}"]:::power`);
+    }
+    for (const pw of powers) {
+      const def = CATALOG_MAP[pw.defId];
+      const id = sanitizeId(pw.designator);
+      lines.push(`    ${id}["${escapeLabel(`${pw.designator}: ${def?.shortName ?? pw.label}`)}"]:::power`);
     }
     lines.push('  end');
     lines.push('');
@@ -74,13 +82,23 @@ export function generateMermaidScript(
     lines.push('');
   }
 
-  // Actuators Subgraph
-  if (actuators.length > 0) {
-    lines.push('  subgraph ACT["Aktuator & Beban"]');
+  // Actuators & Discrete/Passive Subgraph
+  if (actuators.length > 0 || passives.length > 0 || jumpers.length > 0) {
+    lines.push('  subgraph ACT["Aktuator, Pasif & Jumper"]');
     for (const a of actuators) {
       const def = CATALOG_MAP[a.defId];
       const id = sanitizeId(a.designator);
       lines.push(`    ${id}["${escapeLabel(`${a.designator}: ${def?.shortName ?? a.label}`)}"]:::actuator`);
+    }
+    for (const p of passives) {
+      const def = CATALOG_MAP[p.defId];
+      const id = sanitizeId(p.designator);
+      lines.push(`    ${id}["${escapeLabel(`${p.designator}: ${def?.shortName ?? p.label}`)}"]:::power`);
+    }
+    for (const j of jumpers) {
+      const def = CATALOG_MAP[j.defId];
+      const id = sanitizeId(j.designator);
+      lines.push(`    ${id}["${escapeLabel(`${j.designator}: ${def?.shortName ?? j.label}`)}"]:::input`);
     }
     lines.push('  end');
     lines.push('');
@@ -122,7 +140,10 @@ export function generateMermaidScript(
       const perPinLbl = toComp.uid === mcuUid ? conn.fromPinLabel : conn.toPinLabel;
       edgeText = `${mcuPinLbl} ↔ ${perPinLbl}`;
 
-      if (targetCat === 'sensor' || (targetCat === 'tactile' && targetComp.defId !== 'led-5mm')) {
+      if (
+        targetCat === 'sensor' ||
+        (targetCat === 'tactile' && targetComp.defId !== 'led-5mm' && targetComp.defId !== 'led-smd')
+      ) {
         src = targetComp;
         dst = mcus[0] ?? fromComp;
         edgeText = `${perPinLbl} → ${mcuPinLbl}`;

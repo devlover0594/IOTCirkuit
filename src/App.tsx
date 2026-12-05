@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   FilePlus2,
   Layers,
@@ -24,7 +26,7 @@ import {
 } from './data/catalog';
 import {
   BoardConfig,
-  ComponentCategory,
+  ComponentDef,
   NetConnection,
   PcbToolMode,
   PlacedComponent,
@@ -55,14 +57,78 @@ import {
 
 const INITIAL_PRESET = PROJECT_PRESETS[0];
 
-const CATEGORY_TABS: Array<{ id: 'all' | ComponentCategory; label: string }> = [
-  { id: 'all', label: 'Semua' },
-  { id: 'mcu', label: 'MCU' },
-  { id: 'sensor', label: 'Sensor' },
-  { id: 'actuator', label: 'Aktuator' },
-  { id: 'tactile', label: 'Tombol/LED' },
-  { id: 'connector', label: 'Konektor' },
+type CatalogSectionId =
+  | 'mcu'
+  | 'power'
+  | 'sensor'
+  | 'actuator'
+  | 'tactile'
+  | 'resistor_cap'
+  | 'semiconductor'
+  | 'jumper'
+  | 'connector';
+
+interface CatalogSectionMeta {
+  id: CatalogSectionId;
+  label: string;
+  shortLabel: string;
+}
+
+const CATALOG_SECTIONS: CatalogSectionMeta[] = [
+  { id: 'mcu', label: 'Mikrokontroler (MCU)', shortLabel: 'MCU' },
+  { id: 'power', label: 'Power Buck, Boost & Charger', shortLabel: 'Power/Buck' },
+  { id: 'sensor', label: 'Sensor & Komunikasi', shortLabel: 'Sensor' },
+  { id: 'actuator', label: 'Aktuator, Relay & Audio', shortLabel: 'Aktuator' },
+  { id: 'tactile', label: 'Tombol & LED', shortLabel: 'Tombol/LED' },
+  { id: 'resistor_cap', label: 'Resistor & Elco', shortLabel: 'Resistor/Elco' },
+  { id: 'semiconductor', label: 'Transistor, MOSFET, IC & Reg', shortLabel: 'Semikonduktor' },
+  { id: 'jumper', label: 'Jumper Bridge (J)', shortLabel: 'Jumper (J)' },
+  { id: 'connector', label: 'Konektor & Catu Daya', shortLabel: 'Konektor' },
 ];
+
+const SECTION_LABEL_MAP: Record<CatalogSectionId, string> = Object.fromEntries(
+  CATALOG_SECTIONS.map((s) => [s.id, s.shortLabel])
+) as Record<CatalogSectionId, string>;
+
+function getCatalogSectionId(item: ComponentDef): CatalogSectionId {
+  if (
+    item.symbolType === 'resistor' ||
+    item.symbolType === 'elco' ||
+    item.symbolType === 'capacitor'
+  ) {
+    return 'resistor_cap';
+  }
+  if (
+    item.symbolType === 'transistor' ||
+    item.symbolType === 'mosfet' ||
+    item.symbolType === 'diode' ||
+    item.symbolType === 'regulator' ||
+    item.symbolType === 'ic'
+  ) {
+    return 'semiconductor';
+  }
+  if (item.symbolType === 'potentiometer') {
+    return 'tactile';
+  }
+  switch (item.category) {
+    case 'mcu':
+      return 'mcu';
+    case 'power':
+      return 'power';
+    case 'sensor':
+      return 'sensor';
+    case 'actuator':
+      return 'actuator';
+    case 'tactile':
+      return 'tactile';
+    case 'jumper':
+      return 'jumper';
+    case 'connector':
+      return 'connector';
+    default:
+      return 'resistor_cap';
+  }
+}
 
 const NAV_VIEWS: Array<{ id: ViewMode; label: string }> = [
   { id: 'pcb', label: 'Desain PCB' },
@@ -75,7 +141,9 @@ const NAV_VIEWS: Array<{ id: ViewMode; label: string }> = [
 
 export default function App() {
   const [viewMode, setViewMode] = useState<ViewMode>('pcb');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | ComponentCategory>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | CatalogSectionId>('all');
+  const [mountFilter, setMountFilter] = useState<'all' | 'THT' | 'SMD'>('all');
+  const [collapsedSections, setCollapsedSections] = useState<Set<CatalogSectionId>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
 
   const [config, setConfig] = useState<BoardConfig>({
@@ -91,6 +159,7 @@ export default function App() {
     showDrillGuides: true,
     showSilkscreen: true,
     mountingHoles: true,
+    groundPlane: true,
   });
 
   const [placed, setPlaced] = useState<PlacedComponent[]>(() =>
@@ -140,7 +209,10 @@ export default function App() {
     };
   }, [autoRouted, deletedTraceIds, editedTraces, customTraces, customVias, config.copperMode]);
 
-  const conflicts = useMemo(() => detectTraceConflicts(routed.traces), [routed.traces]);
+  const conflicts = useMemo(
+    () => detectTraceConflicts(routed.traces, routed.placed, config),
+    [routed.traces, routed.placed, config]
+  );
 
   const mermaidScript = useMemo(
     () => generateMermaidScript(routed.placed, routed.connections),
@@ -154,16 +226,41 @@ export default function App() {
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return COMPONENT_CATALOG.filter((item) => {
-      if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
+      const sectionId = getCatalogSectionId(item);
+      if (categoryFilter !== 'all' && sectionId !== categoryFilter) return false;
+      const mount = item.mountType ?? 'THT';
+      if (mountFilter !== 'all' && mount !== mountFilter) return false;
       if (!q) return true;
+      const sectionLabel = SECTION_LABEL_MAP[sectionId].toLowerCase();
       return (
         item.name.toLowerCase().includes(q) ||
         item.shortName.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
-        item.footprint.toLowerCase().includes(q)
+        item.footprint.toLowerCase().includes(q) ||
+        mount.toLowerCase().includes(q) ||
+        sectionLabel.includes(q)
       );
     });
-  }, [categoryFilter, searchQuery]);
+  }, [categoryFilter, mountFilter, searchQuery]);
+
+  const groupedCatalog = useMemo(() => {
+    return CATALOG_SECTIONS.map((sec) => ({
+      ...sec,
+      items: filteredCatalog.filter((item) => getCatalogSectionId(item) === sec.id),
+    })).filter((g) => g.items.length > 0);
+  }, [filteredCatalog]);
+
+  const toggleSectionCollapse = (id: CatalogSectionId) => {
+    setCollapsedSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
 
   const resetTraceEdits = () => {
     setEditedTraces({});
@@ -191,17 +288,36 @@ export default function App() {
   };
 
   const handleAddComponent = (defId: string) => {
+    const def = CATALOG_MAP[defId];
+    const targetW =
+      def && def.widthMm >= 55
+        ? Math.max(config.widthMm, Math.round(def.widthMm + 42))
+        : config.widthMm;
+    const targetH =
+      def && def.heightMm >= 50
+        ? Math.max(config.heightMm, Math.round(def.heightMm + 28))
+        : config.heightMm;
+
+    if (targetW !== config.widthMm || targetH !== config.heightMm) {
+      setConfig((prev) => ({
+        ...prev,
+        widthMm: targetW,
+        heightMm: targetH,
+      }));
+    }
+
     const currentIds = placed.map((p) => p.defId);
     const overrides = placed.map((p) => p.pinOverrides);
     const nextPlaced = autoPlaceComponents(
       [...currentIds, defId],
-      config.widthMm,
-      config.heightMm,
+      targetW,
+      targetH,
       [...overrides, undefined]
     );
     setPlaced(nextPlaced);
     setEditedTraces({});
     setDeletedTraceIds(new Set());
+    setCustomTraces((prev) => prev.filter((t) => !t.id.startsWith('custom-jmp-')));
     const newest = nextPlaced[nextPlaced.length - 1];
     if (newest) {
       setSelectedUid(newest.uid);
@@ -210,9 +326,14 @@ export default function App() {
   };
 
   const handleRemoveComponent = (uid: string) => {
+    const targetComp = placed.find((p) => p.uid === uid);
+    const targetDef = targetComp ? CATALOG_MAP[targetComp.defId] : undefined;
     setPlaced((prev) => prev.filter((p) => p.uid !== uid));
     setEditedTraces({});
     setDeletedTraceIds(new Set());
+    if (targetDef?.category === 'jumper') {
+      setCustomTraces((prev) => prev.filter((t) => !t.id.startsWith('custom-jmp-')));
+    }
     if (selectedUid === uid) setSelectedUid(null);
   };
 
@@ -258,11 +379,13 @@ export default function App() {
   };
 
   const handleAutoArrange = () => {
-    const ids = placed.map((p) => p.defId);
-    const overrides = placed.map((p) => p.pinOverrides);
+    const keptPlaced = placed.filter((p) => !p.uid.startsWith('jumper-auto-'));
+    const ids = keptPlaced.map((p) => p.defId);
+    const overrides = keptPlaced.map((p) => p.pinOverrides);
     setPlaced(autoPlaceComponents(ids, config.widthMm, config.heightMm, overrides));
     setEditedTraces({});
     setDeletedTraceIds(new Set());
+    setCustomTraces((prev) => prev.filter((t) => !t.id.startsWith('custom-jmp-')));
     setSelectedTraceId(null);
   };
 
@@ -291,8 +414,17 @@ export default function App() {
     setExtractedPins(res.extractedPins);
     setDetectedLibs(res.detectedLibraries);
 
-    const neededW = res.componentIds.length > 7 ? 115 : 98;
-    const neededH = res.componentIds.length > 7 ? 82 : 74;
+    const isWideBoard = res.mcuId === 'arduino-uno';
+    const neededW = isWideBoard
+      ? Math.max(122, res.componentIds.length > 6 ? 132 : 122)
+      : res.componentIds.length > 7
+      ? 115
+      : 98;
+    const neededH = isWideBoard
+      ? Math.max(86, res.componentIds.length > 6 ? 94 : 86)
+      : res.componentIds.length > 7
+      ? 82
+      : 74;
 
     setConfig((prev) => ({
       ...prev,
@@ -462,16 +594,24 @@ export default function App() {
       }
     }
 
+    if (res.addedJumpersCount > 0) {
+      setPlaced(res.placed);
+    }
     setCustomTraces(nextCustom);
     setEditedTraces(nextEdited);
 
+    const jumperMsg =
+      res.addedJumpersCount > 0
+        ? ` (ditambahkan ${res.addedJumpersCount} Jumper J)`
+        : '';
+
     if (res.remainingConflicts.length === 0) {
       setFixNotice(
-        `Berhasil memperbaiki ${conflicts.length} titik persinggungan secara otomatis.`
+        `Berhasil memperbaiki ${conflicts.length} titik persinggungan secara otomatis${jumperMsg}.`
       );
     } else {
       setFixNotice(
-        `${Math.max(0, conflicts.length - res.remainingConflicts.length)} diperbaiki, ${res.remainingConflicts.length} tersisa (aktifkan Dual Layer atau geser komponen).`
+        `${Math.max(0, conflicts.length - res.remainingConflicts.length)} diperbaiki${jumperMsg}, ${res.remainingConflicts.length} tersisa (aktifkan Dual Layer atau tambah Jumper J manual).`
       );
     }
   };
@@ -593,13 +733,65 @@ export default function App() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari ESP32, relay, sensor, tombol..."
+                placeholder="Cari ESP32, resistor, elco, SMD, jumper..."
                 className="w-full pl-8 pr-3 py-1.5 text-xs rounded-md bg-slate-900 border border-slate-800 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
             </div>
 
+            {/* Category Dropdown + Mount Type (THT / SMD) Filter */}
+            <div className="grid grid-cols-1 gap-2">
+              <select
+                aria-label="Filter kategori komponen"
+                value={categoryFilter}
+                onChange={(e) =>
+                  setCategoryFilter(e.target.value as 'all' | CatalogSectionId)
+                }
+                className="w-full px-2.5 py-1.5 text-xs rounded-md bg-slate-900 border border-slate-800 text-slate-100 focus:outline-none focus:border-cyan-500"
+              >
+                <option value="all">
+                  Semua Kategori ({COMPONENT_CATALOG.length})
+                </option>
+                {CATALOG_SECTIONS.map((sec) => {
+                  const count = COMPONENT_CATALOG.filter(
+                    (c) => getCatalogSectionId(c) === sec.id
+                  ).length;
+                  return (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.label} ({count})
+                    </option>
+                  );
+                })}
+              </select>
+
+              <div className="grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
+                {(['all', 'THT', 'SMD'] as const).map((mt) => (
+                  <button
+                    key={mt}
+                    onClick={() => setMountFilter(mt)}
+                    className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                      mountFilter === mt
+                        ? 'bg-slate-800 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {mt === 'all' ? 'Semua Tipe' : mt === 'THT' ? 'THT (Lubang)' : 'SMD (Tempel)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-1">
-              {CATEGORY_TABS.map((cat) => (
+              <button
+                onClick={() => setCategoryFilter('all')}
+                className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                  categoryFilter === 'all'
+                    ? 'bg-slate-800 text-cyan-300'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                }`}
+              >
+                Semua
+              </button>
+              {CATALOG_SECTIONS.map((cat) => (
                 <button
                   key={cat.id}
                   onClick={() => setCategoryFilter(cat.id)}
@@ -609,39 +801,74 @@ export default function App() {
                       : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
                   }`}
                 >
-                  {cat.label}
+                  {cat.shortLabel}
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Component Catalog List */}
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
-            {filteredCatalog.map((item) => (
-              <div
-                key={item.id}
-                className="p-3 hover:bg-slate-900/50 transition-colors flex items-start justify-between gap-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-100 truncate">
-                    {item.name}
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5 line-clamp-2 leading-relaxed">
-                    {item.description}
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-slate-500 mt-1">
-                    {item.widthMm}×{item.heightMm}mm · {item.pins.length} Pin · {item.voltage}
-                  </div>
-                </div>
-                <button
-                  onClick={() => handleAddComponent(item.id)}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 border border-slate-700/80 transition-colors shrink-0 whitespace-nowrap"
-                >
-                  <Plus className="w-3 h-3" />
-                  Tambah
-                </button>
+          {/* Categorized Component Catalog List */}
+          <div className="flex-1 overflow-y-auto">
+            {groupedCatalog.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                Tidak ada komponen yang cocok dengan filter kategori atau kata kunci pencarian.
               </div>
-            ))}
+            ) : (
+              groupedCatalog.map((group) => {
+                const isCollapsed = collapsedSections.has(group.id);
+                return (
+                  <div key={group.id} className="border-b border-slate-800/70">
+                    <button
+                      type="button"
+                      onClick={() => toggleSectionCollapse(group.id)}
+                      className="sticky top-0 z-10 w-full flex items-center justify-between gap-2 px-3.5 py-2 bg-[#0A0E15] hover:bg-slate-900/90 border-b border-slate-800/80 text-left transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-300 truncate">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                        )}
+                        {group.label}
+                      </span>
+                      <span className="text-[11px] font-mono-tabular text-slate-500 shrink-0">
+                        {group.items.length}
+                      </span>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="divide-y divide-slate-800/50">
+                        {group.items.map((item) => (
+                          <div
+                            key={item.id}
+                            className="p-3 hover:bg-slate-900/50 transition-colors flex items-start justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-100 truncate">
+                                {item.name}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5 line-clamp-2 leading-relaxed">
+                                {item.description}
+                              </div>
+                              <div className="text-[11px] font-mono-tabular text-slate-500 mt-1">
+                                {item.mountType ?? 'THT'} · {group.shortLabel} · {item.widthMm}×{item.heightMm}mm · {item.pins.length} Pin · {item.voltage}
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => handleAddComponent(item.id)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 border border-slate-700/80 transition-colors shrink-0 whitespace-nowrap"
+                            >
+                              <Plus className="w-3 h-3" />
+                              Tambah
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         </aside>
 
@@ -821,6 +1048,18 @@ export default function App() {
                 className="rounded border-slate-700 bg-slate-900 text-cyan-500"
               />
               Lubang Baut M3 di 4 Sudut (3.2mm)
+            </label>
+
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.groundPlane}
+                onChange={(e) =>
+                  handleUpdateConfig({ groundPlane: e.target.checked })
+                }
+                className="rounded border-slate-700 bg-slate-900 text-cyan-500"
+              />
+              Plat Ground di Sekeliling PCB (Copper Pour)
             </label>
 
             <div className="flex items-center gap-2 pt-1">
@@ -1068,6 +1307,8 @@ export default function App() {
               <div className="divide-y divide-slate-800/60 border border-slate-800/80 rounded-md overflow-hidden">
                 {placed.map((comp) => {
                   const isSel = comp.uid === selectedUid;
+                  const def = CATALOG_MAP[comp.defId];
+                  const secLabel = def ? SECTION_LABEL_MAP[getCatalogSectionId(def)] : '';
                   return (
                     <div
                       key={comp.uid}
@@ -1087,7 +1328,7 @@ export default function App() {
                           {comp.label}
                         </div>
                         <div className="text-[11px] font-mono-tabular text-slate-500">
-                          ({comp.xMm.toFixed(0)}, {comp.yMm.toFixed(0)}) mm · {comp.rotation}°
+                          {secLabel ? `${secLabel} · ` : ''}({comp.xMm.toFixed(0)}, {comp.yMm.toFixed(0)}) mm · {comp.rotation}°
                         </div>
                       </div>
                       <button

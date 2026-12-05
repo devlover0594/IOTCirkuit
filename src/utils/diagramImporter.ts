@@ -16,11 +16,30 @@ function matchCatalogId(rawText: string): string | null {
   if (CATALOG_MAP[txt]) return txt;
 
   const rules: Array<{ patterns: RegExp; id: string }> = [
+    { patterns: /esp32-?c3|supermini|c3.*mini/i, id: 'esp32-c3-supermini' },
+    { patterns: /wemos|d1.*mini/i, id: 'wemos-d1-mini' },
+    { patterns: /arduino.*uno|\buno\b/i, id: 'arduino-uno' },
     { patterns: /esp32|devkit/i, id: 'esp32-devkit' },
     { patterns: /esp8266|nodemcu/i, id: 'esp8266-nodemcu' },
     { patterns: /arduino|nano|atmega/i, id: 'arduino-nano' },
+    { patterns: /xl6009/i, id: 'boost-xl6009' },
+    { patterns: /mp1584|mini360.*1584/i, id: 'buck-mp1584' },
+    { patterns: /tp4056|03962a|charger|baterai|li-?ion/i, id: 'charger-tp4056' },
+    { patterns: /lm2596|step-?down.*3a/i, id: 'buck-lm2596' },
+    { patterns: /mt3608|step-?up.*2a/i, id: 'boost-mt3608' },
+    { patterns: /mini-?360|mp2307|\bbuck\b/i, id: 'buck-mini360' },
+    { patterns: /\bboost\b|step-?up/i, id: 'boost-xl6009' },
+    { patterns: /pca9685|servo.*16|pwm.*16/i, id: 'driver-pca9685' },
+    { patterns: /dfplayer|mp3|audio/i, id: 'audio-dfplayer' },
+    { patterns: /tb6612|motor.*driver|driver.*motor/i, id: 'driver-tb6612' },
     { patterns: /relay.*2|2.*ch|2ch/i, id: 'relay-2ch' },
     { patterns: /relay|pompa|pump|lampu|lamp/i, id: 'relay-1ch' },
+    { patterns: /ina219|arus|current.*sensor/i, id: 'sensor-ina219' },
+    { patterns: /ads1115|adc.*16/i, id: 'sensor-ads1115' },
+    { patterns: /max485|rs-?485|modbus/i, id: 'comm-max485' },
+    { patterns: /rc522|mfrc522|rfid|nfc/i, id: 'comm-rfid-rc522' },
+    { patterns: /ds3231|\brtc\b|jam/i, id: 'rtc-ds3231' },
+    { patterns: /microsd|sd.*card|logger/i, id: 'sd-card-spi' },
     { patterns: /dht22|dht11|\bdht\b/i, id: 'dht22' },
     { patterns: /bme280|bmp280|\bbme\b/i, id: 'bme280' },
     { patterns: /oled|ssd1306|display|layar/i, id: 'oled-ssd1306' },
@@ -30,9 +49,27 @@ function matchCatalogId(rawText: string): string | null {
     { patterns: /mq-?2|mq-?135|gas|asap/i, id: 'mq2-gas' },
     { patterns: /ds18b20|1-wire|onewire/i, id: 'ds18b20' },
     { patterns: /buzzer|alarm|piezo|speaker/i, id: 'buzzer-5v' },
+    { patterns: /ams1117|ldo.*3\.?3|regulator.*smd/i, id: 'reg-ams1117-smd' },
+    { patterns: /7805|lm7805|regulator.*5v/i, id: 'reg-7805-tht' },
+    { patterns: /pc817|opto|optocoupler/i, id: 'opto-pc817' },
+    { patterns: /mosfet.*smd|ao3400|si2302|sot-?23.*mosfet/i, id: 'mosfet-smd' },
     { patterns: /mosfet|irlz44/i, id: 'mosfet-irlz44n' },
+    { patterns: /transistor.*smd|mmbt|bc847|sot-?23/i, id: 'transistor-npn-smd' },
+    { patterns: /transistor|2n2222|bc547|to-?92|\bnpn\b|\bbjt\b/i, id: 'transistor-npn-tht' },
+    { patterns: /resistor.*smd|0805.*res|\br_0805\b/i, id: 'resistor-smd' },
+    { patterns: /resistor|ohm|pull-?up|pull-?down/i, id: 'resistor-tht' },
+    { patterns: /(?:100nf|keramik|ceramic|mlcc|decoupl).*smd|0805.*cap/i, id: 'cap-100nf-smd' },
+    { patterns: /100nf|keramik|ceramic|mlcc|decoupl/i, id: 'cap-100nf-tht' },
+    { patterns: /elco.*smd|kapasitor.*smd|cap.*smd/i, id: 'elco-smd' },
+    { patterns: /elco|kapasitor|electrolytic|capacitor/i, id: 'elco-tht' },
+    { patterns: /diod[ae].*smd|ss14|sod-?123|\bsma\b/i, id: 'diode-smd' },
+    { patterns: /diod[ae]|1n4007|1n4148|flyback/i, id: 'diode-tht' },
+    { patterns: /jumper.*smd|0ohm.*smd|1206.*jumper/i, id: 'jumper-smd' },
+    { patterns: /jumper|\bjmp\b|bridge/i, id: 'jumper-wire' },
+    { patterns: /trimpot|potensio|\bpot\b/i, id: 'pot-trimpot' },
     { patterns: /rotary|ec11|encoder/i, id: 'rotary-ec11' },
     { patterns: /tactile|button|tombol|\bbtn\b|switch/i, id: 'tactile-btn' },
+    { patterns: /led.*smd|0805.*led/i, id: 'led-smd' },
     { patterns: /\bled\b|indikator/i, id: 'led-5mm' },
     { patterns: /jst|jst-xh/i, id: 'jst-4p' },
     { patterns: /barrel|dc_jack|adaptor/i, id: 'barrel-dc' },
@@ -86,6 +123,17 @@ export function parseMermaidToPcb(
 
   for (const line of lines) {
     const cleanLine = line.replace(/:::[A-Za-z0-9_]+/g, '').trim();
+    const lineWithoutEdgeLabel = cleanLine.replace(/\|"[^"]*"\||\|[^|]*\|/g, ' ');
+    let nm: RegExpExecArray | null;
+    nodePattern.lastIndex = 0;
+    while ((nm = nodePattern.exec(lineWithoutEdgeLabel)) !== null) {
+      if (!nm[1]) continue;
+      const lbl = nm[2] || nm[3] || nm[4];
+      if (lbl || !edgePattern.test(cleanLine)) {
+        registerNode(nm[1], lbl);
+      }
+    }
+
     const edgeMatch = cleanLine.match(edgePattern);
     if (edgeMatch) {
       const fromId = edgeMatch[1];
@@ -125,16 +173,6 @@ export function parseMermaidToPcb(
           }
         }
       }
-      continue;
-    }
-
-    // Standalone node declaration
-    let nm: RegExpExecArray | null;
-    nodePattern.lastIndex = 0;
-    while ((nm = nodePattern.exec(cleanLine)) !== null) {
-      if (!nm[1]) continue;
-      const lbl = nm[2] || nm[3] || nm[4];
-      registerNode(nm[1], lbl);
     }
   }
 
@@ -163,8 +201,9 @@ export function parseMermaidToPcb(
     summary.unshift('Auto MCU → ESP32 DevKit');
   }
 
-  const neededW = Math.max(boardWidthMm, componentIds.length > 6 ? 110 : 95);
-  const neededH = Math.max(boardHeightMm, componentIds.length > 6 ? 80 : 72);
+  const hasWideMcu = componentIds.includes('arduino-uno');
+  const neededW = Math.max(boardWidthMm, hasWideMcu ? 122 : componentIds.length > 6 ? 110 : 95);
+  const neededH = Math.max(boardHeightMm, hasWideMcu ? 86 : componentIds.length > 6 ? 80 : 72);
 
   const placed = autoPlaceComponents(
     componentIds,

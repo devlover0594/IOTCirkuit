@@ -1,9 +1,31 @@
 export type ComponentCategory =
   | 'mcu'
+  | 'power'
   | 'actuator'
   | 'sensor'
   | 'tactile'
-  | 'connector';
+  | 'passive'
+  | 'connector'
+  | 'jumper';
+
+export type ComponentMountType = 'THT' | 'SMD';
+
+export type ComponentSymbolType =
+  | 'mcu'
+  | 'module'
+  | 'power_module'
+  | 'charger_module'
+  | 'resistor'
+  | 'capacitor'
+  | 'elco'
+  | 'diode'
+  | 'led'
+  | 'transistor'
+  | 'mosfet'
+  | 'regulator'
+  | 'ic'
+  | 'potentiometer'
+  | 'jumper';
 
 export type PinType =
   | 'power_5v'
@@ -23,10 +45,15 @@ export interface PinDef {
   /** Offset in mm from component top-left origin */
   dx: number;
   dy: number;
-  /** Drill hole diameter in mm (0 for SMD, 0.8-1.2 for THT) */
+  /** Drill hole diameter in mm (0 for SMD, 0.8-1.3 for THT) */
   drillMm: number;
-  /** Copper pad diameter in mm */
+  /** Copper pad diameter in mm (or circular bounding size) */
   padMm: number;
+  /** Pad geometry: circle for THT, rect for SMD */
+  padShape?: 'circle' | 'rect';
+  /** Optional rectangular SMD pad dimensions in mm */
+  padW?: number;
+  padH?: number;
   type: PinType;
   /** Optional default MCU pin capability or Arduino/ESP GPIO number */
   gpioNum?: number;
@@ -40,6 +67,8 @@ export interface ComponentDef {
   name: string;
   shortName: string;
   category: ComponentCategory;
+  mountType?: ComponentMountType;
+  symbolType?: ComponentSymbolType;
   description: string;
   footprint: string;
   /** Physical bounding box in mm */
@@ -133,6 +162,8 @@ export interface TraceConflict {
   traceBId: string;
   netA: string;
   netB: string;
+  kind?: 'trace' | 'hole';
+  label?: string;
 }
 
 export interface BoardConfig {
@@ -148,6 +179,7 @@ export interface BoardConfig {
   showDrillGuides: boolean;
   showSilkscreen: boolean;
   mountingHoles: boolean;
+  groundPlane: boolean;
 }
 
 export interface RoutedBoard {

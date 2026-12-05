@@ -45,14 +45,30 @@ function getDesignatorPrefix(def: ComponentDef): string {
   switch (def.category) {
     case 'mcu':
       return 'U';
+    case 'power':
+      return def.id.includes('charger') ? 'CHG' : 'PS';
     case 'actuator':
-      return def.id.includes('relay') ? 'K' : def.id.includes('buzzer') ? 'BZ' : 'Q';
+      if (def.id.includes('relay')) return 'K';
+      if (def.id.includes('buzzer')) return 'BZ';
+      if (def.id.includes('dfplayer')) return 'MP';
+      if (def.id.includes('pca9685') || def.id.includes('driver')) return 'DRV';
+      return 'Q';
     case 'sensor':
       return def.id.includes('oled') ? 'DSP' : 'S';
     case 'tactile':
-      return def.id.includes('led') ? 'LED' : 'SW';
-    case 'connector':
+      return def.id.includes('led') ? 'LED' : def.id.includes('pot') ? 'RV' : 'SW';
+    case 'passive':
+      if (def.id.includes('resistor')) return 'R';
+      if (def.id.includes('elco') || def.id.includes('cap')) return 'C';
+      if (def.id.includes('diode')) return 'D';
+      if (def.id.includes('transistor') || def.id.includes('mosfet')) return 'Q';
+      if (def.id.includes('reg')) return 'VR';
+      if (def.id.includes('opto')) return 'IC';
+      return 'P';
+    case 'jumper':
       return 'J';
+    case 'connector':
+      return 'CN';
     default:
       return 'X';
   }
@@ -72,16 +88,18 @@ export function autoPlaceComponents(
     .filter((item): item is { def: ComponentDef; idx: number } => Boolean(item.def));
 
   const mcus = defsWithIdx.filter((d) => d.def.category === 'mcu');
+  const powers = defsWithIdx.filter((d) => d.def.category === 'power');
   const connectors = defsWithIdx.filter((d) => d.def.category === 'connector');
   const actuators = defsWithIdx.filter((d) => d.def.category === 'actuator');
   const sensors = defsWithIdx.filter((d) => d.def.category === 'sensor');
   const tactiles = defsWithIdx.filter((d) => d.def.category === 'tactile');
+  const passives = defsWithIdx.filter((d) => d.def.category === 'passive');
+  const jumpers = defsWithIdx.filter((d) => d.def.category === 'jumper');
 
   const occupied: Array<{ x: number; y: number; w: number; h: number }> = [];
-  const margin = 7;
-  const gap = 5;
+  const margin = 5.0;
 
-  const overlaps = (x: number, y: number, w: number, h: number) => {
+  const overlaps = (x: number, y: number, w: number, h: number, gap: number) => {
     for (const r of occupied) {
       if (x < r.x + r.w + gap && x + w + gap > r.x && y < r.y + r.h + gap && y + h + gap > r.y) {
         return true;
@@ -100,27 +118,69 @@ export function autoPlaceComponents(
     counts[prefix] = (counts[prefix] || 0) + 1;
     const designator = `${prefix}${counts[prefix]}`;
 
-    let bestX = Math.max(margin, Math.min(boardWidthMm - def.widthMm - margin, prefX));
-    let bestY = Math.max(margin, Math.min(boardHeightMm - def.heightMm - margin, prefY));
+    const clampedPrefX = Math.max(margin, Math.min(boardWidthMm - def.widthMm - margin, prefX));
+    const clampedPrefY = Math.max(margin, Math.min(boardHeightMm - def.heightMm - margin, prefY));
 
-    if (overlaps(bestX, bestY, def.widthMm, def.heightMm)) {
+    const candidatesRot: Array<0 | 90> = [0, 90];
+    let bestX = snap(clampedPrefX, 1.27);
+    let bestY = snap(clampedPrefY, 1.27);
+    let bestRot: 0 | 90 = 0;
+
+    if (
+      overlaps(bestX, bestY, def.widthMm, def.heightMm, 3.5) ||
+      bestX < margin ||
+      bestX + def.widthMm > boardWidthMm - margin ||
+      bestY < margin ||
+      bestY + def.heightMm > boardHeightMm - margin
+    ) {
       let found = false;
-      for (let sy = margin; sy <= boardHeightMm - def.heightMm - margin; sy += 4) {
-        for (let sx = margin; sx <= boardWidthMm - def.widthMm - margin; sx += 4) {
-          if (!overlaps(sx, sy, def.widthMm, def.heightMm)) {
-            bestX = sx;
-            bestY = sy;
-            found = true;
-            break;
-          }
-        }
+      for (const rot of candidatesRot) {
         if (found) break;
+        const candW = rot === 90 ? def.heightMm : def.widthMm;
+        const candH = rot === 90 ? def.widthMm : def.heightMm;
+        const gaps = rot === 0 ? [3.5, 2.0, 0.8, 0] : [2.0, 0.8, 0];
+        for (const tryGap of gaps) {
+          const searchMargin = tryGap === 0 ? 3.5 : margin;
+          let minScore = Infinity;
+          for (
+            let sy = searchMargin;
+            sy <= boardHeightMm - candH - searchMargin + 0.01;
+            sy += 1.27
+          ) {
+            for (
+              let sx = searchMargin;
+              sx <= boardWidthMm - candW - searchMargin + 0.01;
+              sx += 1.27
+            ) {
+              const rx = snap(sx, 1.27);
+              const ry = snap(sy, 1.27);
+              if (
+                rx < searchMargin - 0.1 ||
+                ry < searchMargin - 0.1 ||
+                rx + candW > boardWidthMm - searchMargin + 0.1 ||
+                ry + candH > boardHeightMm - searchMargin + 0.1
+              ) {
+                continue;
+              }
+              if (!overlaps(rx, ry, candW, candH, tryGap)) {
+                const dist = Math.hypot(rx - clampedPrefX, ry - clampedPrefY);
+                if (dist < minScore) {
+                  minScore = dist;
+                  bestX = rx;
+                  bestY = ry;
+                  bestRot = rot;
+                  found = true;
+                }
+              }
+            }
+          }
+          if (found) break;
+        }
       }
     }
 
-    bestX = snap(bestX, 1.27);
-    bestY = snap(bestY, 1.27);
-    occupied.push({ x: bestX, y: bestY, w: def.widthMm, h: def.heightMm });
+    const finalDims = getRotatedDims(def, bestRot);
+    occupied.push({ x: bestX, y: bestY, w: finalDims.widthMm, h: finalDims.heightMm });
 
     placed.push({
       uid: `${def.id}-${origIdx}-${Math.random().toString(36).slice(2, 6)}`,
@@ -129,47 +189,99 @@ export function autoPlaceComponents(
       label: def.shortName,
       xMm: bestX,
       yMm: bestY,
-      rotation: 0,
+      rotation: bestRot,
       pinOverrides: pinOverridesList?.[origIdx],
     });
   };
 
-  // 1. Place MCU centered-left
+  const hasConnectors = connectors.length > 0;
+  // 1. Place MCU centered-left (leave room on left for power/terminal connectors)
   mcus.forEach((m, i) => {
-    const px = i === 0 ? Math.max(margin + 12, boardWidthMm * 0.25 - m.def.widthMm / 2) : margin + i * 34;
+    const leftRoom = hasConnectors && boardWidthMm >= 85 ? margin + 17.5 : margin + 5;
+    const px =
+      i === 0
+        ? m.def.widthMm >= 50
+          ? leftRoom
+          : Math.max(leftRoom, boardWidthMm * 0.26 - m.def.widthMm / 2)
+        : margin + i * 34;
     const py = Math.max(margin, (boardHeightMm - m.def.heightMm) / 2);
     placeInZone(m.def, m.idx, px, py);
   });
 
-  // 2. Place Power/External Connectors along left edge
-  connectors.forEach((c, i) => {
-    placeInZone(c.def, c.idx, margin, margin + i * (c.def.heightMm + 6));
+  const mcuRightEdge = placed.reduce((maxX, p) => {
+    const d = CATALOG_MAP[p.defId];
+    const r = d ? getRotatedDims(d, p.rotation) : { widthMm: 0 };
+    return Math.max(maxX, p.xMm + r.widthMm);
+  }, margin);
+
+  // 2. Place Power/External Connectors along left edge (below top-left mounting hole)
+  let connY = margin + 2.5;
+  connectors.forEach((c) => {
+    placeInZone(c.def, c.idx, margin, connY);
+    connY += c.def.heightMm + 4;
   });
 
-  // 3. Place Actuators (Relays, Buzzer, MOSFET) on top-right
+  // 2b. Place Power Buck, Boost & Charger Modules along lower-left / center-bottom power zone
+  let pwrX = margin;
+  let pwrY = Math.max(connY + 2, boardHeightMm - 28);
+  powers.forEach((pw) => {
+    placeInZone(pw.def, pw.idx, pwrX, pwrY);
+    pwrX += pw.def.widthMm + 4;
+    if (pwrX > boardWidthMm - 35) {
+      pwrX = margin;
+      pwrY = Math.max(margin, pwrY - pw.def.heightMm - 4);
+    }
+  });
+
+  // 3. Place Actuators (largest first so big modules get clean open area) on top-right
+  const sortedActuators = [...actuators].sort(
+    (a, b) => b.def.widthMm * b.def.heightMm - a.def.widthMm * a.def.heightMm
+  );
   let actY = margin;
-  actuators.forEach((a) => {
+  sortedActuators.forEach((a) => {
     placeInZone(a.def, a.idx, boardWidthMm - a.def.widthMm - margin, actY);
-    actY += a.def.heightMm + 6;
+    actY += a.def.heightMm + 4;
   });
 
-  // 4. Place Sensors in mid-right / top-center
-  let senX = boardWidthMm * 0.52;
+  // 4. Place Sensors (largest first, e.g. OLED 27x27 before smaller breakout boards) in mid-right
+  const sortedSensors = [...sensors].sort(
+    (a, b) => b.def.widthMm * b.def.heightMm - a.def.widthMm * a.def.heightMm
+  );
+  let senX = Math.max(boardWidthMm * 0.52, mcuRightEdge + 3.5);
   let senY = margin;
-  sensors.forEach((s) => {
-    if (senY + s.def.heightMm > boardHeightMm - 20) {
+  sortedSensors.forEach((s) => {
+    if (senY + s.def.heightMm > boardHeightMm - 14) {
       senY = margin;
-      senX += 24;
+      senX += 18;
     }
     placeInZone(s.def, s.idx, senX, senY);
-    senY += s.def.heightMm + 6;
+    senY += s.def.heightMm + 4;
   });
 
-  // 5. Place Tactile Buttons & LEDs along bottom accessible edge
-  let tacX = margin + 16;
+  // 5. Place Tactile Buttons & LEDs along bottom/remaining space
+  let tacX = margin + 14;
   tactiles.forEach((t) => {
     placeInZone(t.def, t.idx, tacX, boardHeightMm - t.def.heightMm - margin);
-    tacX += t.def.widthMm + 6;
+    tacX += t.def.widthMm + 4;
+  });
+
+  // 6. Place Discrete/Passive parts (Resistor, Elco, Diode, Transistor, SMD MOSFET)
+  let pasX = margin + 2;
+  let pasY = boardHeightMm - 18;
+  passives.forEach((p) => {
+    placeInZone(p.def, p.idx, pasX, pasY);
+    pasX += p.def.widthMm + 3;
+    if (pasX > boardWidthMm - 20) {
+      pasX = boardWidthMm * 0.48;
+      pasY = Math.max(margin, pasY - 12);
+    }
+  });
+
+  // 7. Place manual Jumpers in open middle zone
+  let jmpY = boardHeightMm * 0.45;
+  jumpers.forEach((j) => {
+    placeInZone(j.def, j.idx, boardWidthMm * 0.46, jmpY);
+    jmpY += j.def.heightMm + 4;
   });
 
   return placed;
@@ -397,12 +509,12 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
     return chosen;
   };
 
-  // Connect all non-MCU signal pins
+  // Connect all non-MCU, non-Jumper signal pins
   let sigIdx = 0;
   for (const comp of placed) {
     if (comp.uid === mainMcu.uid) continue;
     const def = CATALOG_MAP[comp.defId];
-    if (!def) continue;
+    if (!def || def.category === 'jumper') continue;
 
     for (const pin of def.pins) {
       if (
@@ -440,7 +552,8 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
     }
   }
 
-  // Route traces using candidate paths + Grid A* fallback
+  // Route traces using hole-aware candidate paths + Grid A* fallback
+  const holes = collectBoardHoles(placed, config);
   const traces: TraceSegment[] = [];
   const vias: ViaPoint[] = [];
   const placedMap = new Map(placed.map((p) => [p.uid, p]));
@@ -462,18 +575,36 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
     const traceWidth = isPower ? Math.max(config.traceWidthMm, 0.8) : config.traceWidthMm;
     const cands = buildRouteCandidates(p1, p2, idx, config.widthMm, config.heightMm);
 
-    if (config.copperMode === '1-layer') {
-      let best = pickBestCandidate(cands, traces, 'B.Cu', conn.netName);
-      if (best.conflicts > 0) {
-        const aStarPts = findAStarTracePath(p1, p2, traces, placed, 'B.Cu', conn.netName, config);
+    const tryLayer = (layer: 'F.Cu' | 'B.Cu') => {
+      let best = pickBestCandidate(cands, traces, holes, layer, conn.netName, traceWidth);
+      if (best.score > 0) {
+        const aStarPts = findAStarTracePath(
+          p1,
+          p2,
+          traces,
+          holes,
+          layer,
+          conn.netName,
+          traceWidth,
+          config
+        );
         if (aStarPts) {
-          const aStarConf = countTraceLayerConflicts(aStarPts, traces, 'B.Cu', conn.netName);
-          if (aStarConf < best.conflicts) {
-            best = { pts: aStarPts, conflicts: aStarConf };
+          const score = scoreTracePath(aStarPts, traces, holes, layer, conn.netName, traceWidth);
+          if (score.score < best.score) {
+            best = { pts: aStarPts, ...score };
           }
         }
       }
-      if (best.conflicts > 0) {
+      return best;
+    };
+
+    if (config.copperMode === '1-layer') {
+      const best = tryLayer('B.Cu');
+      if (best.holeConflicts > 0) {
+        warnings.push(
+          `Jalur ${conn.netName} terlalu rapat dengan lubang komponen: geser posisi komponen atau perbesar ukuran papan.`
+        );
+      } else if (best.traceConflicts > 0) {
         warnings.push(
           `Jalur ${conn.netName} masih bersilangan di mode 1-Layer: gunakan kawat jumper atau aktifkan mode Dual Layer.`
         );
@@ -490,18 +621,9 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
       const primaryLayer: 'F.Cu' | 'B.Cu' = isPower ? 'B.Cu' : 'F.Cu';
       const secondaryLayer: 'F.Cu' | 'B.Cu' = primaryLayer === 'F.Cu' ? 'B.Cu' : 'F.Cu';
 
-      let primaryAttempt = pickBestCandidate(cands, traces, primaryLayer, conn.netName);
-      if (primaryAttempt.conflicts > 0) {
-        const aStarPrimary = findAStarTracePath(p1, p2, traces, placed, primaryLayer, conn.netName, config);
-        if (aStarPrimary) {
-          const c = countTraceLayerConflicts(aStarPrimary, traces, primaryLayer, conn.netName);
-          if (c < primaryAttempt.conflicts) {
-            primaryAttempt = { pts: aStarPrimary, conflicts: c };
-          }
-        }
-      }
+      const primaryAttempt = tryLayer(primaryLayer);
 
-      if (primaryAttempt.conflicts === 0) {
+      if (primaryAttempt.score === 0) {
         traces.push({
           id: `tr-${idx}`,
           netName: conn.netName,
@@ -511,18 +633,9 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
           points: primaryAttempt.pts,
         });
       } else {
-        let secondaryAttempt = pickBestCandidate(cands, traces, secondaryLayer, conn.netName);
-        if (secondaryAttempt.conflicts > 0) {
-          const aStarSec = findAStarTracePath(p1, p2, traces, placed, secondaryLayer, conn.netName, config);
-          if (aStarSec) {
-            const c = countTraceLayerConflicts(aStarSec, traces, secondaryLayer, conn.netName);
-            if (c < secondaryAttempt.conflicts) {
-              secondaryAttempt = { pts: aStarSec, conflicts: c };
-            }
-          }
-        }
+        const secondaryAttempt = tryLayer(secondaryLayer);
 
-        if (secondaryAttempt.conflicts === 0) {
+        if (secondaryAttempt.score === 0) {
           traces.push({
             id: `tr-${idx}`,
             netName: conn.netName,
@@ -531,35 +644,60 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
             widthMm: traceWidth,
             points: secondaryAttempt.pts,
           });
-        } else if (primaryAttempt.pts.length >= 4) {
-          const splitIdx = Math.floor(primaryAttempt.pts.length / 2);
-          const viaPt = primaryAttempt.pts[splitIdx];
-          traces.push({
-            id: `tr-${idx}-a`,
-            netName: conn.netName,
-            netType: conn.netType,
-            layer: primaryLayer,
-            widthMm: traceWidth,
-            points: primaryAttempt.pts.slice(0, splitIdx + 1),
+        } else if (
+          primaryAttempt.holeConflicts === 0 &&
+          primaryAttempt.pts.length >= 4 &&
+          primaryAttempt.traceConflicts > 0
+        ) {
+          const midIdx = Math.floor(primaryAttempt.pts.length / 2);
+          const candidateViaIndices = [midIdx, midIdx - 1, midIdx + 1].filter(
+            (vi) => vi >= 1 && vi <= primaryAttempt.pts.length - 2
+          );
+          const validSplitIdx = candidateViaIndices.find((vi) => {
+            const vp = primaryAttempt.pts[vi];
+            return !holes.some(
+              (h) => Math.hypot(vp.x - h.x, vp.y - h.y) < h.padMm / 2 + 0.85
+            );
           });
-          traces.push({
-            id: `tr-${idx}-b`,
-            netName: conn.netName,
-            netType: conn.netType,
-            layer: secondaryLayer,
-            widthMm: traceWidth,
-            points: primaryAttempt.pts.slice(splitIdx),
-          });
-          vias.push({
-            id: `via-${idx}`,
-            xMm: viaPt.x,
-            yMm: viaPt.y,
-            drillMm: 0.4,
-            padMm: 0.9,
-            netName: conn.netName,
-          });
+          if (validSplitIdx !== undefined) {
+            const viaPt = primaryAttempt.pts[validSplitIdx];
+            traces.push({
+              id: `tr-${idx}-a`,
+              netName: conn.netName,
+              netType: conn.netType,
+              layer: primaryLayer,
+              widthMm: traceWidth,
+              points: primaryAttempt.pts.slice(0, validSplitIdx + 1),
+            });
+            traces.push({
+              id: `tr-${idx}-b`,
+              netName: conn.netName,
+              netType: conn.netType,
+              layer: secondaryLayer,
+              widthMm: traceWidth,
+              points: primaryAttempt.pts.slice(validSplitIdx),
+            });
+            vias.push({
+              id: `via-${idx}`,
+              xMm: viaPt.x,
+              yMm: viaPt.y,
+              drillMm: 0.4,
+              padMm: 0.9,
+              netName: conn.netName,
+            });
+          } else {
+            const useSec = secondaryAttempt.score < primaryAttempt.score;
+            traces.push({
+              id: `tr-${idx}`,
+              netName: conn.netName,
+              netType: conn.netType,
+              layer: useSec ? secondaryLayer : primaryLayer,
+              widthMm: traceWidth,
+              points: useSec ? secondaryAttempt.pts : primaryAttempt.pts,
+            });
+          }
         } else {
-          const useSec = secondaryAttempt.conflicts < primaryAttempt.conflicts;
+          const useSec = secondaryAttempt.score < primaryAttempt.score;
           traces.push({
             id: `tr-${idx}`,
             netName: conn.netName,
@@ -573,17 +711,84 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
     }
   });
 
+  // Final automatic cleanup pass if any crossing/hole conflict can be eliminated by re-order
+  const postConflicts = detectTraceConflicts(traces, placed, config);
+  let finalTraces = traces;
+  const finalVias = vias;
+  if (postConflicts.length > 0) {
+    const resolved = resolveTraceConflicts(traces, vias, placed, config);
+    finalTraces = resolved.traces;
+  }
+
   return {
     placed,
     connections,
-    traces,
-    vias,
+    traces: finalTraces,
+    vias: finalVias,
     bom: buildBom(placed),
     warnings,
   };
 }
 
-// ================= GEOMETRY, A* PATHFINDER & CONFLICT RESOLVER =================
+// ================= GEOMETRY, HOLE OBSTACLES, A* PATHFINDER & CONFLICT RESOLVER =================
+
+export interface HoleObstacle {
+  x: number;
+  y: number;
+  drillMm: number;
+  padMm: number;
+  kind: 'pin' | 'mounting';
+  layer: 'all' | 'F.Cu' | 'B.Cu';
+  label: string;
+}
+
+export function collectBoardHoles(
+  placed: PlacedComponent[],
+  config?: Pick<BoardConfig, 'widthMm' | 'heightMm' | 'mountingHoles' | 'copperMode'>
+): HoleObstacle[] {
+  const holes: HoleObstacle[] = [];
+  const smdLayer: 'F.Cu' | 'B.Cu' = config?.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+
+  for (const comp of placed) {
+    const def = CATALOG_MAP[comp.defId];
+    if (!def) continue;
+    for (const pin of def.pins) {
+      const pos = getPinWorldPos(comp, pin);
+      holes.push({
+        x: pos.x,
+        y: pos.y,
+        drillMm: pin.drillMm,
+        padMm: pin.padMm,
+        kind: 'pin',
+        layer: pin.drillMm > 0 ? 'all' : smdLayer,
+        label: `${comp.designator}.${pin.label}`,
+      });
+    }
+  }
+
+  if (config?.mountingHoles) {
+    const inset = 3.5;
+    const mhCoords = [
+      { x: inset, y: inset },
+      { x: config.widthMm - inset, y: inset },
+      { x: inset, y: config.heightMm - inset },
+      { x: config.widthMm - inset, y: config.heightMm - inset },
+    ];
+    mhCoords.forEach((pt, idx) => {
+      holes.push({
+        x: pt.x,
+        y: pt.y,
+        drillMm: 3.2,
+        padMm: 5.2,
+        kind: 'mounting',
+        layer: 'all',
+        label: `MH${idx + 1}`,
+      });
+    });
+  }
+
+  return holes;
+}
 
 function ccw(a: PointMm, b: PointMm, c: PointMm): boolean {
   return (c.y - a.y) * (b.x - a.x) > (b.y - a.y) * (c.x - a.x);
@@ -603,7 +808,6 @@ function segDist(a: PointMm, b: PointMm, p: PointMm): number {
 function getIntersectionPoint(a1: PointMm, a2: PointMm, b1: PointMm, b2: PointMm): PointMm | null {
   const denom = (a1.x - a2.x) * (b1.y - b2.y) - (a1.y - a2.y) * (b1.x - b2.x);
   if (Math.abs(denom) < 1e-6) {
-    // Parallel close segments — return midpoint of closest endpoints
     return { x: (a1.x + a2.x + b1.x + b2.x) / 4, y: (a1.y + a2.y + b1.y + b2.y) / 4 };
   }
   const t = ((a1.x - b1.x) * (b1.y - b2.y) - (a1.y - b1.y) * (b1.x - b2.x)) / denom;
@@ -639,11 +843,77 @@ function segmentsConflict(a1: PointMm, a2: PointMm, b1: PointMm, b2: PointMm): b
   return minD < 0.65;
 }
 
+function getHoleMinClearance(hole: HoleObstacle, traceWidthMm: number): number {
+  if (hole.kind === 'mounting') {
+    return hole.padMm / 2 + traceWidthMm / 2 + 0.35;
+  }
+  return Math.max(
+    hole.drillMm / 2 + traceWidthMm / 2 + 0.3,
+    hole.padMm / 2 + traceWidthMm / 2 + 0.04
+  );
+}
+
+function isHoleExemptForTrace(
+  hole: HoleObstacle,
+  segIdx: number,
+  totalSegs: number,
+  segA: PointMm,
+  segB: PointMm,
+  traceStart: PointMm,
+  traceEnd: PointMm
+): boolean {
+  if (hole.kind === 'mounting') return false;
+  const padExitTol = hole.padMm / 2 + 0.45;
+  if (samePoint(hole, traceStart, 0.45) && segIdx <= 2) {
+    if (samePoint(segA, hole, padExitTol)) return true;
+  }
+  if (samePoint(hole, traceEnd, 0.45) && segIdx >= totalSegs - 3) {
+    if (samePoint(segB, hole, padExitTol)) return true;
+  }
+  return false;
+}
+
+function isHoleOnLayer(hole: HoleObstacle, traceLayer?: 'F.Cu' | 'B.Cu'): boolean {
+  if (!traceLayer || hole.layer === 'all') return true;
+  return hole.layer === traceLayer;
+}
+
+function countTraceHoleConflicts(
+  pts: PointMm[],
+  holes: HoleObstacle[],
+  traceWidthMm: number,
+  traceLayer?: 'F.Cu' | 'B.Cu'
+): number {
+  if (pts.length < 2 || holes.length === 0) return 0;
+  const traceStart = pts[0];
+  const traceEnd = pts[pts.length - 1];
+  const totalSegs = pts.length - 1;
+  let count = 0;
+
+  for (const hole of holes) {
+    if (!isHoleOnLayer(hole, traceLayer)) continue;
+    const minDist = getHoleMinClearance(hole, traceWidthMm);
+    let hit = false;
+    for (let i = 0; i < totalSegs; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (isHoleExemptForTrace(hole, i, totalSegs, a, b, traceStart, traceEnd)) continue;
+      if (segDist(a, b, hole) < minDist) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) count++;
+  }
+
+  return count;
+}
+
 function makeChamferedMidX(p1: PointMm, p2: PointMm, midXRaw: number, boardW: number): PointMm[] {
   const dx = p2.x - p1.x;
   const dy = p2.y - p1.y;
   if (Math.abs(dx) < 0.2 || Math.abs(dy) < 0.2) return [p1, p2];
-  const clampedMidX = Math.max(2.5, Math.min(boardW - 2.5, snap(midXRaw, 0.5)));
+  const clampedMidX = Math.max(5.5, Math.min(boardW - 5.5, snap(midXRaw, 0.5)));
   const chamfer = Math.min(1.5, Math.abs(clampedMidX - p1.x) * 0.35, Math.abs(dy) * 0.35);
   const signX = clampedMidX >= p1.x ? 1 : -1;
   const signY = dy >= 0 ? 1 : -1;
@@ -665,7 +935,7 @@ function makeChamferedMidY(p1: PointMm, p2: PointMm, midYRaw: number, boardH: nu
   const dx = p2.x - p1.x;
   const dy = p2.y - p1.y;
   if (Math.abs(dx) < 0.2 || Math.abs(dy) < 0.2) return [p1, p2];
-  const clampedMidY = Math.max(2.5, Math.min(boardH - 2.5, snap(midYRaw, 0.5)));
+  const clampedMidY = Math.max(5.5, Math.min(boardH - 5.5, snap(midYRaw, 0.5)));
   const chamfer = Math.min(1.5, Math.abs(dx) * 0.35, Math.abs(clampedMidY - p1.y) * 0.35);
   const signX = dx >= 0 ? 1 : -1;
   const signY = clampedMidY >= p1.y ? 1 : -1;
@@ -695,18 +965,39 @@ function buildRouteCandidates(
   const baseLane = ((idx % 5) - 2) * 1.6;
   const cands: PointMm[][] = [];
 
-  for (const off of [0, 1.8, -1.8, 3.8, -3.8, 6.5, -6.5]) {
+  for (const off of [0, 2.2, -2.2, 4.5, -4.5, 7.5, -7.5]) {
     cands.push(makeChamferedMidX(p1, p2, p1.x + dx * 0.5 + baseLane + off, boardW));
   }
-  for (const off of [0, 2.0, -2.0, 4.5, -4.5]) {
+  for (const off of [0, 2.2, -2.2, 4.5, -4.5, 7.5, -7.5]) {
     cands.push(makeChamferedMidY(p1, p2, p1.y + dy * 0.5 + baseLane + off, boardH));
   }
   cands.push([p1, { x: p2.x, y: p1.y }, p2]);
   cands.push([p1, { x: p1.x, y: p2.y }, p2]);
-  cands.push(makeChamferedMidY(p1, p2, 3.8, boardH));
-  cands.push(makeChamferedMidY(p1, p2, boardH - 3.8, boardH));
-  cands.push(makeChamferedMidX(p1, p2, 3.8, boardW));
-  cands.push(makeChamferedMidX(p1, p2, boardW - 3.8, boardW));
+
+  // Escape stubs to safely exit vertical/horizontal 2.54mm pin headers before routing
+  const esc = 2.4;
+  for (const sx of [-esc, esc]) {
+    const ex1 = Math.max(2.2, Math.min(boardW - 2.2, p1.x + sx));
+    cands.push([p1, { x: ex1, y: p1.y }, { x: ex1, y: p2.y }, p2]);
+    for (const sy of [-esc, esc]) {
+      const ey2 = Math.max(2.2, Math.min(boardH - 2.2, p2.y + sy));
+      cands.push([p1, { x: ex1, y: p1.y }, { x: ex1, y: ey2 }, { x: p2.x, y: ey2 }, p2]);
+    }
+  }
+  for (const sy of [-esc, esc]) {
+    const ey1 = Math.max(2.2, Math.min(boardH - 2.2, p1.y + sy));
+    cands.push([p1, { x: p1.x, y: ey1 }, { x: p2.x, y: ey1 }, p2]);
+    for (const sx of [-esc, esc]) {
+      const ex2 = Math.max(2.2, Math.min(boardW - 2.2, p2.x + sx));
+      cands.push([p1, { x: p1.x, y: ey1 }, { x: ex2, y: ey1 }, { x: ex2, y: p2.y }, p2]);
+    }
+  }
+
+  // Safe perimeter detours avoiding corner mounting holes (3.5mm inset + 3.3mm clear)
+  cands.push(makeChamferedMidY(p1, p2, 6.8, boardH));
+  cands.push(makeChamferedMidY(p1, p2, boardH - 6.8, boardH));
+  cands.push(makeChamferedMidX(p1, p2, 6.8, boardW));
+  cands.push(makeChamferedMidX(p1, p2, boardW - 6.8, boardW));
 
   return cands;
 }
@@ -736,39 +1027,101 @@ function countTraceLayerConflicts(
   return conflicts;
 }
 
+function scoreTracePath(
+  pts: PointMm[],
+  existingTraces: TraceSegment[],
+  holes: HoleObstacle[],
+  layer: 'F.Cu' | 'B.Cu',
+  netName: string,
+  traceWidthMm: number,
+  ignoreTraceId?: string
+): { traceConflicts: number; holeConflicts: number; score: number } {
+  const holeConflicts = countTraceHoleConflicts(pts, holes, traceWidthMm, layer);
+  const traceConflicts = countTraceLayerConflicts(pts, existingTraces, layer, netName, ignoreTraceId);
+  return {
+    holeConflicts,
+    traceConflicts,
+    score: holeConflicts * 100 + traceConflicts,
+  };
+}
+
 function pickBestCandidate(
   cands: PointMm[][],
   existingTraces: TraceSegment[],
+  holes: HoleObstacle[],
   layer: 'F.Cu' | 'B.Cu',
   netName: string,
+  traceWidthMm: number,
   ignoreTraceId?: string
-): { pts: PointMm[]; conflicts: number } {
+): { pts: PointMm[]; holeConflicts: number; traceConflicts: number; score: number } {
   let bestPts = cands[0];
-  let bestConflicts = Infinity;
+  let best = { holeConflicts: Infinity, traceConflicts: Infinity, score: Infinity };
   for (const cand of cands) {
-    const c = countTraceLayerConflicts(cand, existingTraces, layer, netName, ignoreTraceId);
-    if (c === 0) return { pts: cand, conflicts: 0 };
-    if (c < bestConflicts) {
-      bestConflicts = c;
+    const res = scoreTracePath(cand, existingTraces, holes, layer, netName, traceWidthMm, ignoreTraceId);
+    if (res.score === 0) return { pts: cand, ...res };
+    if (res.score < best.score) {
+      best = res;
       bestPts = cand;
     }
   }
-  return { pts: bestPts, conflicts: bestConflicts };
+  return { pts: bestPts, ...best };
+}
+
+class MinHeap {
+  private items: Array<{ idx: number; f: number }> = [];
+  get length() {
+    return this.items.length;
+  }
+  push(item: { idx: number; f: number }) {
+    this.items.push(item);
+    let i = this.items.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this.items[p].f <= this.items[i].f) break;
+      const tmp = this.items[p];
+      this.items[p] = this.items[i];
+      this.items[i] = tmp;
+      i = p;
+    }
+  }
+  pop(): { idx: number; f: number } | undefined {
+    const top = this.items[0];
+    const last = this.items.pop();
+    if (this.items.length > 0 && last) {
+      this.items[0] = last;
+      let i = 0;
+      const n = this.items.length;
+      while (true) {
+        let smallest = i;
+        const l = 2 * i + 1;
+        const r = 2 * i + 2;
+        if (l < n && this.items[l].f < this.items[smallest].f) smallest = l;
+        if (r < n && this.items[r].f < this.items[smallest].f) smallest = r;
+        if (smallest === i) break;
+        const tmp = this.items[i];
+        this.items[i] = this.items[smallest];
+        this.items[smallest] = tmp;
+        i = smallest;
+      }
+    }
+    return top;
+  }
 }
 
 function findAStarTracePath(
   p1: PointMm,
   p2: PointMm,
   existingTraces: TraceSegment[],
-  placed: PlacedComponent[],
+  holes: HoleObstacle[],
   layer: 'F.Cu' | 'B.Cu',
   netName: string,
+  traceWidthMm: number,
   config: BoardConfig,
   ignoreTraceId?: string
 ): PointMm[] | null {
-  const step = 1.5;
-  const cols = Math.max(10, Math.floor(config.widthMm / step) + 1);
-  const rows = Math.max(10, Math.floor(config.heightMm / step) + 1);
+  const step = 1.0;
+  const cols = Math.max(12, Math.floor(config.widthMm / step) + 1);
+  const rows = Math.max(12, Math.floor(config.heightMm / step) + 1);
 
   const toCell = (pt: PointMm) => ({
     gx: Math.max(1, Math.min(cols - 2, Math.round(pt.x / step))),
@@ -778,151 +1131,202 @@ function findAStarTracePath(
   const start = toCell(p1);
   const goal = toCell(p2);
 
-  // Build obstacle bitmap for pads & existing same-layer traces
-  const blocked = new Uint8Array(cols * rows);
+  // Separate hole bitmap (HARD obstacle — never cross) from same-layer trace bitmap (SOFT fallback if enclosed)
+  const blockedHole = new Uint8Array(cols * rows);
+  const blockedTrace = new Uint8Array(cols * rows);
+
   const activeLayerTraces = existingTraces.filter(
     (t) => t.layer === layer && t.netName !== netName && t.id !== ignoreTraceId
   );
 
+  const traceClearance = Math.max(0.9, traceWidthMm + 0.35);
   for (const tr of activeLayerTraces) {
     for (let i = 0; i < tr.points.length - 1; i++) {
       const a = tr.points[i];
       const b = tr.points[i + 1];
-      const minGx = Math.max(0, Math.floor(Math.min(a.x, b.x) / step) - 1);
-      const maxGx = Math.min(cols - 1, Math.ceil(Math.max(a.x, b.x) / step) + 1);
-      const minGy = Math.max(0, Math.floor(Math.min(a.y, b.y) / step) - 1);
-      const maxGy = Math.min(rows - 1, Math.ceil(Math.max(a.y, b.y) / step) + 1);
+      const minGx = Math.max(0, Math.floor(Math.min(a.x, b.x) / step) - 2);
+      const maxGx = Math.min(cols - 1, Math.ceil(Math.max(a.x, b.x) / step) + 2);
+      const minGy = Math.max(0, Math.floor(Math.min(a.y, b.y) / step) - 2);
+      const maxGy = Math.min(rows - 1, Math.ceil(Math.max(a.y, b.y) / step) + 2);
       for (let gy = minGy; gy <= maxGy; gy++) {
         for (let gx = minGx; gx <= maxGx; gx++) {
           const pt = { x: gx * step, y: gy * step };
-          if (segDist(a, b, pt) < 0.95) {
-            blocked[gy * cols + gx] = 1;
+          if (segDist(a, b, pt) < traceClearance) {
+            blockedTrace[gy * cols + gx] = 1;
           }
         }
       }
     }
   }
 
-  for (const comp of placed) {
-    const def = CATALOG_MAP[comp.defId];
-    if (!def) continue;
-    for (const pin of def.pins) {
-      const pos = getPinWorldPos(comp, pin);
-      if (samePoint(pos, p1, 1.3) || samePoint(pos, p2, 1.3)) continue;
-      const c = toCell(pos);
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = c.gx + dx;
-          const ny = c.gy + dy;
-          if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
-            const pt = { x: nx * step, y: ny * step };
-            if (Math.hypot(pt.x - pos.x, pt.y - pos.y) < pin.padMm / 2 + 0.55) {
-              blocked[ny * cols + nx] = 1;
-            }
+  for (const hole of holes) {
+    if (!isHoleOnLayer(hole, layer)) continue;
+    if (hole.kind === 'pin' && (samePoint(hole, p1, 0.45) || samePoint(hole, p2, 0.45))) {
+      continue;
+    }
+    const minDist = getHoleMinClearance(hole, traceWidthMm) + 0.22;
+    const radCells = Math.ceil(minDist / step) + 1;
+    const c = toCell(hole);
+    for (let dy = -radCells; dy <= radCells; dy++) {
+      for (let dx = -radCells; dx <= radCells; dx++) {
+        const nx = c.gx + dx;
+        const ny = c.gy + dy;
+        if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
+          const pt = { x: nx * step, y: ny * step };
+          if (Math.hypot(pt.x - hole.x, pt.y - hole.y) < minDist) {
+            blockedHole[ny * cols + nx] = 1;
           }
         }
       }
     }
   }
-
-  // Ensure start & goal cells remain open
-  blocked[start.gy * cols + start.gx] = 0;
-  blocked[goal.gy * cols + goal.gx] = 0;
 
   const startIdx = start.gy * cols + start.gx;
   const goalIdx = goal.gy * cols + goal.gx;
+  blockedHole[startIdx] = 0;
+  blockedHole[goalIdx] = 0;
 
-  const gScore = new Float32Array(cols * rows).fill(Infinity);
-  const parent = new Int32Array(cols * rows).fill(-1);
-  const dirTaken = new Int8Array(cols * rows).fill(-1);
-  const closed = new Uint8Array(cols * rows);
+  const runSearch = (allowTracePenalty: boolean): PointMm[] | null => {
+    const gScore = new Float32Array(cols * rows).fill(Infinity);
+    const parent = new Int32Array(cols * rows).fill(-1);
+    const dirTaken = new Int8Array(cols * rows).fill(-1);
+    const closed = new Uint8Array(cols * rows);
 
-  gScore[startIdx] = 0;
-  const open: Array<{ idx: number; f: number }> = [
-    { idx: startIdx, f: Math.abs(goal.gx - start.gx) + Math.abs(goal.gy - start.gy) },
-  ];
+    gScore[startIdx] = 0;
+    const open = new MinHeap();
+    open.push({ idx: startIdx, f: Math.abs(goal.gx - start.gx) + Math.abs(goal.gy - start.gy) });
 
-  const dirs = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ];
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
 
-  let found = false;
-  let iterations = 0;
-  const maxIterations = cols * rows * 2;
+    let found = false;
+    let iterations = 0;
+    const maxIterations = cols * rows * 3;
 
-  while (open.length > 0 && iterations++ < maxIterations) {
-    // Pop lowest f
-    let bestI = 0;
-    for (let i = 1; i < open.length; i++) {
-      if (open[i].f < open[bestI].f) bestI = i;
-    }
-    const cur = open.splice(bestI, 1)[0];
-    if (cur.idx === goalIdx) {
-      found = true;
-      break;
-    }
-    if (closed[cur.idx]) continue;
-    closed[cur.idx] = 1;
+    while (open.length > 0 && iterations++ < maxIterations) {
+      const cur = open.pop();
+      if (!cur) break;
+      if (cur.idx === goalIdx) {
+        found = true;
+        break;
+      }
+      if (closed[cur.idx]) continue;
+      closed[cur.idx] = 1;
 
-    const cx = cur.idx % cols;
-    const cy = Math.floor(cur.idx / cols);
+      const cx = cur.idx % cols;
+      const cy = Math.floor(cur.idx / cols);
 
-    for (let d = 0; d < 4; d++) {
-      const nx = cx + dirs[d][0];
-      const ny = cy + dirs[d][1];
-      if (nx <= 0 || nx >= cols - 1 || ny <= 0 || ny >= rows - 1) continue;
-      const nIdx = ny * cols + nx;
-      if (closed[nIdx] || blocked[nIdx]) continue;
+      for (let d = 0; d < 4; d++) {
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx <= 0 || nx >= cols - 1 || ny <= 0 || ny >= rows - 1) continue;
+        const nIdx = ny * cols + nx;
+        if (closed[nIdx] || blockedHole[nIdx]) continue;
+        if (!allowTracePenalty && blockedTrace[nIdx]) continue;
 
-      const turnPenalty = dirTaken[cur.idx] !== -1 && dirTaken[cur.idx] !== d ? 0.35 : 0;
-      const tentativeG = gScore[cur.idx] + 1 + turnPenalty;
-      if (tentativeG < gScore[nIdx]) {
-        parent[nIdx] = cur.idx;
-        dirTaken[nIdx] = d;
-        gScore[nIdx] = tentativeG;
-        const h = Math.abs(goal.gx - nx) + Math.abs(goal.gy - ny);
-        open.push({ idx: nIdx, f: tentativeG + h });
+        const traceCost = blockedTrace[nIdx] ? 35 : 0;
+        const turnPenalty = dirTaken[cur.idx] !== -1 && dirTaken[cur.idx] !== d ? 0.35 : 0;
+        const tentativeG = gScore[cur.idx] + 1 + turnPenalty + traceCost;
+        if (tentativeG < gScore[nIdx]) {
+          parent[nIdx] = cur.idx;
+          dirTaken[nIdx] = d;
+          gScore[nIdx] = tentativeG;
+          const h = Math.abs(goal.gx - nx) + Math.abs(goal.gy - ny);
+          open.push({ idx: nIdx, f: tentativeG + h });
+        }
       }
     }
-  }
 
-  if (!found) return null;
+    if (!found) return null;
 
-  // Reconstruct grid points
-  const rawPts: PointMm[] = [];
-  let traceIdx = goalIdx;
-  while (traceIdx !== -1 && traceIdx !== startIdx) {
-    const gx = traceIdx % cols;
-    const gy = Math.floor(traceIdx / cols);
-    rawPts.push({ x: Number((gx * step).toFixed(2)), y: Number((gy * step).toFixed(2)) });
-    traceIdx = parent[traceIdx];
-  }
-  rawPts.reverse();
-
-  const fullPts: PointMm[] = [p1, ...rawPts.slice(1, -1), p2];
-  // Prune collinear points for clean crisp vectors
-  const pruned: PointMm[] = [fullPts[0]];
-  for (let i = 1; i < fullPts.length - 1; i++) {
-    const prev = pruned[pruned.length - 1];
-    const curr = fullPts[i];
-    const next = fullPts[i + 1];
-    const colX = Math.abs(prev.x - curr.x) < 0.05 && Math.abs(curr.x - next.x) < 0.05;
-    const colY = Math.abs(prev.y - curr.y) < 0.05 && Math.abs(curr.y - next.y) < 0.05;
-    if (!colX && !colY) {
-      pruned.push(curr);
+    const gridPts: PointMm[] = [];
+    let traceIdx = goalIdx;
+    while (traceIdx !== -1) {
+      const gx = traceIdx % cols;
+      const gy = Math.floor(traceIdx / cols);
+      gridPts.push({ x: Number((gx * step).toFixed(2)), y: Number((gy * step).toFixed(2)) });
+      if (traceIdx === startIdx) break;
+      traceIdx = parent[traceIdx];
     }
+    gridPts.reverse();
+
+    const fullPts: PointMm[] = [p1];
+    if (gridPts.length >= 3) {
+      // Skip gridPts[0] (closest rounded cell to p1) and gridPts[1] if still inside p1 pad so there's no U-hook
+      let sIdx = 1;
+      if (gridPts.length >= 4 && samePoint(gridPts[1], p1, 0.9)) {
+        sIdx = 2;
+      }
+      let eIdx = gridPts.length - 2;
+      if (eIdx - sIdx >= 1 && samePoint(gridPts[eIdx], p2, 0.9)) {
+        eIdx = gridPts.length - 3;
+      }
+
+      const firstG = gridPts[sIdx];
+      const optA = { x: firstG.x, y: p1.y };
+      const optB = { x: p1.x, y: firstG.y };
+      const cA = countTraceHoleConflicts([p1, optA, firstG], holes, traceWidthMm, layer);
+      const cB = countTraceHoleConflicts([p1, optB, firstG], holes, traceWidthMm, layer);
+      fullPts.push(cA <= cB ? optA : optB);
+      for (let i = sIdx; i <= eIdx; i++) {
+        fullPts.push(gridPts[i]);
+      }
+      const lastG = gridPts[eIdx];
+      const endOptA = { x: lastG.x, y: p2.y };
+      const endOptB = { x: p2.x, y: lastG.y };
+      const ecA = countTraceHoleConflicts([lastG, endOptA, p2], holes, traceWidthMm, layer);
+      const ecB = countTraceHoleConflicts([lastG, endOptB, p2], holes, traceWidthMm, layer);
+      fullPts.push(ecA <= ecB ? endOptA : endOptB);
+    }
+    fullPts.push(p2);
+
+    const deduped: PointMm[] = [fullPts[0]];
+    for (let i = 1; i < fullPts.length; i++) {
+      if (!samePoint(deduped[deduped.length - 1], fullPts[i], 0.05)) {
+        deduped.push(fullPts[i]);
+      }
+    }
+
+    if (deduped.length <= 2) return deduped;
+
+    const pruned: PointMm[] = [deduped[0]];
+    for (let i = 1; i < deduped.length - 1; i++) {
+      const prev = pruned[pruned.length - 1];
+      const curr = deduped[i];
+      const next = deduped[i + 1];
+      const colX = Math.abs(prev.x - curr.x) < 0.05 && Math.abs(curr.x - next.x) < 0.05;
+      const colY = Math.abs(prev.y - curr.y) < 0.05 && Math.abs(curr.y - next.y) < 0.05;
+      if (!colX && !colY) {
+        pruned.push(curr);
+      }
+    }
+    pruned.push(deduped[deduped.length - 1]);
+    return pruned;
+  };
+
+  // Phase 1: strictly avoid holes AND same-layer traces
+  const clean = runSearch(false);
+  if (clean && countTraceHoleConflicts(clean, holes, traceWidthMm, layer) === 0) {
+    return clean;
   }
-  pruned.push(fullPts[fullPts.length - 1]);
-  return pruned;
+
+  // Phase 2: strictly avoid holes while minimizing trace crossings (allows via hopping or jumper instead of piercing a hole!)
+  return runSearch(true);
 }
 
-export function detectTraceConflicts(traces: TraceSegment[]): TraceConflict[] {
+export function detectTraceConflicts(
+  traces: TraceSegment[],
+  placed: PlacedComponent[] = [],
+  config?: Pick<BoardConfig, 'widthMm' | 'heightMm' | 'mountingHoles' | 'copperMode'>
+): TraceConflict[] {
   const conflicts: TraceConflict[] = [];
   const seenPairs = new Set<string>();
 
+  // 1. Trace-to-trace crossings on the same copper layer
   for (let i = 0; i < traces.length; i++) {
     const ta = traces[i];
     if (ta.points.length < 2) continue;
@@ -960,6 +1364,48 @@ export function detectTraceConflicts(traces: TraceSegment[]): TraceConflict[] {
             traceBId: tb.id,
             netA: ta.netName,
             netB: tb.netName,
+            kind: 'trace',
+            label: `${ta.netName} × ${tb.netName}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 2. Trace-to-hole intersections (component pins & M3 mounting holes)
+  if (placed.length > 0 || config?.mountingHoles) {
+    const holes = collectBoardHoles(placed, config);
+    for (const tr of traces) {
+      if (tr.points.length < 2) continue;
+      const traceStart = tr.points[0];
+      const traceEnd = tr.points[tr.points.length - 1];
+
+      const totalSegs = tr.points.length - 1;
+      for (const hole of holes) {
+        if (!isHoleOnLayer(hole, tr.layer)) continue;
+        const minDist = getHoleMinClearance(hole, tr.widthMm);
+        let hitsHole = false;
+        for (let i = 0; i < totalSegs; i++) {
+          const a = tr.points[i];
+          const b = tr.points[i + 1];
+          if (isHoleExemptForTrace(hole, i, totalSegs, a, b, traceStart, traceEnd)) continue;
+          if (segDist(a, b, hole) < minDist) {
+            hitsHole = true;
+            break;
+          }
+        }
+        if (hitsHole) {
+          conflicts.push({
+            id: `conf-hole-${conflicts.length}`,
+            xMm: Number(hole.x.toFixed(2)),
+            yMm: Number(hole.y.toFixed(2)),
+            layer: tr.layer,
+            traceAId: tr.id,
+            traceBId: tr.id,
+            netA: tr.netName,
+            netB: hole.label,
+            kind: 'hole',
+            label: `${tr.netName} melewati ${hole.label}`,
           });
         }
       }
@@ -974,20 +1420,30 @@ export function resolveTraceConflicts(
   vias: ViaPoint[],
   placed: PlacedComponent[],
   config: BoardConfig
-): { traces: TraceSegment[]; vias: ViaPoint[]; remainingConflicts: TraceConflict[]; fixedCount: number } {
+): {
+  traces: TraceSegment[];
+  vias: ViaPoint[];
+  placed: PlacedComponent[];
+  remainingConflicts: TraceConflict[];
+  fixedCount: number;
+  addedJumpersCount: number;
+} {
   let workingTraces = traces.map((t) => ({ ...t, points: [...t.points] }));
   const workingVias = [...vias];
+  const workingPlaced = [...placed];
+  const holes = collectBoardHoles(workingPlaced, config);
   let fixedCount = 0;
+  let addedJumpersCount = 0;
 
-  // Up to 3 passes to resolve cascading or two-sided conflicts cleanly
+  // Up to 3 passes to resolve both hole intersections and trace-to-trace crossings
   for (let pass = 0; pass < 3; pass++) {
-    const currentConflicts = detectTraceConflicts(workingTraces);
+    const currentConflicts = detectTraceConflicts(workingTraces, workingPlaced, config);
     if (currentConflicts.length === 0) break;
 
     const conflictingIds = new Set<string>();
     for (const c of currentConflicts) {
       conflictingIds.add(c.traceBId);
-      if (pass >= 1) {
+      if (c.kind === 'hole' || pass >= 1) {
         conflictingIds.add(c.traceAId);
       }
     }
@@ -1001,49 +1457,311 @@ export function resolveTraceConflicts(
       const p1 = tr.points[0];
       const p2 = tr.points[tr.points.length - 1];
       const others = workingTraces.filter((_, i) => i !== tIdx);
-      const currentConf = countTraceLayerConflicts(tr.points, others, tr.layer, tr.netName);
-      if (currentConf === 0) continue;
+      const curScore = scoreTracePath(
+        tr.points,
+        others,
+        holes,
+        tr.layer,
+        tr.netName,
+        tr.widthMm
+      );
+      if (curScore.score === 0) continue;
 
       const cands = buildRouteCandidates(p1, p2, tIdx, config.widthMm, config.heightMm);
 
-      // 1. Try clean orthogonal candidate or A* on current layer
-      const sameLayerCand = pickBestCandidate(cands, others, tr.layer, tr.netName);
-      if (sameLayerCand.conflicts === 0) {
+      // 1. Try clean orthogonal candidate or A* on current layer (avoiding both holes & traces)
+      const sameLayerCand = pickBestCandidate(
+        cands,
+        others,
+        holes,
+        tr.layer,
+        tr.netName,
+        tr.widthMm
+      );
+      if (sameLayerCand.score === 0) {
         workingTraces[tIdx] = { ...tr, points: sameLayerCand.pts };
         fixedCount++;
         continue;
       }
 
-      const aStarSame = findAStarTracePath(p1, p2, others, placed, tr.layer, tr.netName, config);
-      if (aStarSame && countTraceLayerConflicts(aStarSame, others, tr.layer, tr.netName) === 0) {
-        workingTraces[tIdx] = { ...tr, points: aStarSame };
-        fixedCount++;
-        continue;
+      const aStarSame = findAStarTracePath(
+        p1,
+        p2,
+        others,
+        holes,
+        tr.layer,
+        tr.netName,
+        tr.widthMm,
+        config
+      );
+      if (aStarSame) {
+        const aScore = scoreTracePath(aStarSame, others, holes, tr.layer, tr.netName, tr.widthMm);
+        if (aScore.score === 0) {
+          workingTraces[tIdx] = { ...tr, points: aStarSame };
+          fixedCount++;
+          continue;
+        }
+        if (aScore.score < curScore.score) {
+          workingTraces[tIdx] = { ...tr, points: aStarSame };
+          fixedCount++;
+        }
       }
 
-      // 2. If 2-layer mode, move trace cleanly to opposite layer (or A* on opposite layer)
+      // 2. If 2-layer mode, try routing on opposite layer (still strictly avoiding all holes)
       if (config.copperMode === '2-layer') {
         const oppLayer: 'F.Cu' | 'B.Cu' = tr.layer === 'F.Cu' ? 'B.Cu' : 'F.Cu';
-        const oppCand = pickBestCandidate(cands, others, oppLayer, tr.netName);
-        if (oppCand.conflicts === 0) {
+        const oppCand = pickBestCandidate(
+          cands,
+          others,
+          holes,
+          oppLayer,
+          tr.netName,
+          tr.widthMm
+        );
+        if (oppCand.score === 0) {
           workingTraces[tIdx] = { ...tr, layer: oppLayer, points: oppCand.pts };
           fixedCount++;
           continue;
         }
-        const aStarOpp = findAStarTracePath(p1, p2, others, placed, oppLayer, tr.netName, config);
-        if (aStarOpp && countTraceLayerConflicts(aStarOpp, others, oppLayer, tr.netName) === 0) {
-          workingTraces[tIdx] = { ...tr, layer: oppLayer, points: aStarOpp };
-          fixedCount++;
-          continue;
+        const aStarOpp = findAStarTracePath(
+          p1,
+          p2,
+          others,
+          holes,
+          oppLayer,
+          tr.netName,
+          tr.widthMm,
+          config
+        );
+        if (aStarOpp) {
+          const oppScore = scoreTracePath(aStarOpp, others, holes, oppLayer, tr.netName, tr.widthMm);
+          if (oppScore.score === 0 || oppScore.score < curScore.score) {
+            workingTraces[tIdx] = { ...tr, layer: oppLayer, points: aStarOpp };
+            fixedCount++;
+            continue;
+          }
         }
       }
+    }
+  }
+
+  // 3. Single-Layer Jumper (J) Auto-Bridge: eliminate remaining B.Cu crossings by placing a J jumper component!
+  const jumperTht = CATALOG_MAP['jumper-wire'];
+  const jumperSmd = CATALOG_MAP['jumper-smd'];
+  const jumperCandidates = [jumperTht, jumperSmd].filter((d): d is ComponentDef => Boolean(d));
+
+  if (config.copperMode === '1-layer' && jumperCandidates.length > 0) {
+    let existingJCount = workingPlaced.filter((p) => p.designator.startsWith('J')).length;
+
+    for (let guard = 0; guard < 12; guard++) {
+      const traceConfs = detectTraceConflicts(workingTraces, workingPlaced, config).filter(
+        (c) => c.kind !== 'hole'
+      );
+      if (traceConfs.length === 0) break;
+
+      let bridgedAny = false;
+      for (const conf of traceConfs) {
+        const tryBridgePair = (bridgeId: string, underId: string): boolean => {
+          const bIdx = workingTraces.findIndex((t) => t.id === bridgeId);
+          const uIdx = workingTraces.findIndex((t) => t.id === underId);
+          if (bIdx === -1 || uIdx === -1) return false;
+          const trBridge = workingTraces[bIdx];
+          const trUnder = workingTraces[uIdx];
+          if (trBridge.points.length < 2) return false;
+
+          const hitPt = { x: conf.xMm, y: conf.yMm };
+          let bestSegIdx = 0;
+          let bestSegD = Infinity;
+          for (let i = 0; i < trBridge.points.length - 1; i++) {
+            const d = segDist(trBridge.points[i], trBridge.points[i + 1], hitPt);
+            if (d < bestSegD) {
+              bestSegD = d;
+              bestSegIdx = i;
+            }
+          }
+
+          const segA = trBridge.points[bestSegIdx];
+          const segB = trBridge.points[bestSegIdx + 1];
+          const dx = segB.x - segA.x;
+          const dy = segB.y - segA.y;
+          const segLen = Math.hypot(dx, dy);
+          if (segLen < 0.5) return false;
+          const ux = dx / segLen;
+          const uy = dy / segLen;
+          const hitProj = (hitPt.x - segA.x) * ux + (hitPt.y - segA.y) * uy;
+
+          const isHoriz = Math.abs(dx) >= Math.abs(dy);
+          const rot: 0 | 90 = isHoriz ? 0 : 90;
+
+          const inBounds = (pt: PointMm) =>
+            pt.x >= 3.0 && pt.x <= config.widthMm - 3.0 && pt.y >= 3.0 && pt.y <= config.heightMm - 3.0;
+
+          for (const jumperDef of jumperCandidates) {
+            const dims = getRotatedDims(jumperDef, rot);
+            const pinSpan = Math.hypot(
+              jumperDef.pins[1].dx - jumperDef.pins[0].dx,
+              jumperDef.pins[1].dy - jumperDef.pins[0].dy
+            );
+            const halfSpan = pinSpan / 2;
+            const maxShift = Math.max(0, halfSpan - 1.75);
+            const slideOffsets = [
+              0,
+              hitProj < halfSpan + 0.5 ? Math.min(maxShift, halfSpan + 0.6 - hitProj) : -Math.min(maxShift, hitProj + halfSpan + 0.6 - segLen),
+              maxShift * 0.65,
+              -maxShift * 0.65,
+              maxShift,
+              -maxShift,
+            ];
+
+            for (const slide of slideOffsets) {
+              const centerProj = hitProj + slide;
+              const cx = Number((segA.x + ux * centerProj).toFixed(2));
+              const cy = Number((segA.y + uy * centerProj).toFixed(2));
+
+              const candComp: PlacedComponent = {
+                uid: `jumper-auto-${Date.now().toString(36)}-${guard}`,
+                defId: jumperDef.id,
+                designator: `J${existingJCount + 1}`,
+                label: jumperDef.shortName,
+                xMm: Number((cx - dims.widthMm / 2).toFixed(2)),
+                yMm: Number((cy - dims.heightMm / 2).toFixed(2)),
+                rotation: rot,
+              };
+
+              const p1World = getPinWorldPos(candComp, jumperDef.pins[0]);
+              const p2World = getPinWorldPos(candComp, jumperDef.pins[1]);
+              if (!inBounds(p1World) || !inBounds(p2World)) continue;
+
+              // Ensure jumper pins don't overlap existing holes or the under-passing trace
+              const pinClear = holes.every(
+                (h) =>
+                  Math.hypot(p1World.x - h.x, p1World.y - h.y) >= h.padMm / 2 + 1.1 &&
+                  Math.hypot(p2World.x - h.x, p2World.y - h.y) >= h.padMm / 2 + 1.1
+              );
+              if (!pinClear) continue;
+
+              let hitsUnder = false;
+              for (let k = 0; k < trUnder.points.length - 1; k++) {
+                if (
+                  segDist(trUnder.points[k], trUnder.points[k + 1], p1World) < 1.55 ||
+                  segDist(trUnder.points[k], trUnder.points[k + 1], p2World) < 1.55
+                ) {
+                  hitsUnder = true;
+                  break;
+                }
+              }
+              if (hitsUnder) continue;
+
+              const dP1ToA = Math.hypot(p1World.x - segA.x, p1World.y - segA.y);
+              const dP2ToA = Math.hypot(p2World.x - segA.x, p2World.y - segA.y);
+              const pinStart = dP1ToA <= dP2ToA ? p1World : p2World;
+              const pinEnd = dP1ToA <= dP2ToA ? p2World : p1World;
+
+              const startProj = (pinStart.x - segA.x) * ux + (pinStart.y - segA.y) * uy;
+              const endProj = (pinEnd.x - segA.x) * ux + (pinEnd.y - segA.y) * uy;
+
+              let leftPts = [...trBridge.points.slice(0, bestSegIdx + 1), pinStart];
+              let rightPts = [pinEnd, ...trBridge.points.slice(bestSegIdx + 1)];
+              const others = workingTraces.filter((_, idx) => idx !== bIdx);
+
+              if (
+                startProj < 0.2 ||
+                countTraceLayerConflicts(leftPts, [trUnder], trBridge.layer, trBridge.netName) > 0 ||
+                countTraceHoleConflicts(leftPts, holes, trBridge.widthMm, trBridge.layer) > 0
+              ) {
+                const routedLeft = findAStarTracePath(
+                  trBridge.points[0],
+                  pinStart,
+                  others,
+                  holes,
+                  trBridge.layer,
+                  trBridge.netName,
+                  trBridge.widthMm,
+                  config
+                );
+                if (!routedLeft || countTraceHoleConflicts(routedLeft, holes, trBridge.widthMm, trBridge.layer) > 0) {
+                  continue;
+                }
+                leftPts = routedLeft;
+              }
+
+              if (
+                endProj > segLen - 0.2 ||
+                countTraceLayerConflicts(rightPts, [trUnder], trBridge.layer, trBridge.netName) > 0 ||
+                countTraceHoleConflicts(rightPts, holes, trBridge.widthMm, trBridge.layer) > 0
+              ) {
+                const routedRight = findAStarTracePath(
+                  pinEnd,
+                  trBridge.points[trBridge.points.length - 1],
+                  [...others, { ...trBridge, points: leftPts }],
+                  holes,
+                  trBridge.layer,
+                  trBridge.netName,
+                  trBridge.widthMm,
+                  config
+                );
+                if (!routedRight || countTraceHoleConflicts(routedRight, holes, trBridge.widthMm, trBridge.layer) > 0) {
+                  continue;
+                }
+                rightPts = routedRight;
+              }
+
+              const nextTraces = workingTraces.filter((_, idx) => idx !== bIdx);
+              nextTraces.push({ ...trBridge, points: leftPts });
+              nextTraces.push({
+                ...trBridge,
+                id: `custom-jmp-${existingJCount + 1}-${Date.now().toString(36).slice(-4)}`,
+                points: rightPts,
+              });
+
+              const nextPlaced = [...workingPlaced, candComp];
+              const prevAll = detectTraceConflicts(workingTraces, workingPlaced, config);
+              const afterAll = detectTraceConflicts(nextTraces, nextPlaced, config);
+              const afterHoleCount = afterAll.filter((c) => c.kind === 'hole').length;
+              const prevHoleCount = prevAll.filter((c) => c.kind === 'hole').length;
+              if (afterHoleCount > prevHoleCount || afterAll.length >= prevAll.length) {
+                continue;
+              }
+
+              workingTraces = nextTraces;
+              workingPlaced.push(candComp);
+              for (const jpin of jumperDef.pins) {
+                if (jpin.drillMm <= 0) continue;
+                const jw = getPinWorldPos(candComp, jpin);
+                holes.push({
+                  x: jw.x,
+                  y: jw.y,
+                  drillMm: jpin.drillMm,
+                  padMm: jpin.padMm,
+                  kind: 'pin',
+                  layer: 'all',
+                  label: `${candComp.designator}.${jpin.label}`,
+                });
+              }
+              existingJCount++;
+              addedJumpersCount++;
+              fixedCount++;
+              return true;
+            }
+          }
+          return false;
+        };
+
+        if (tryBridgePair(conf.traceAId, conf.traceBId) || tryBridgePair(conf.traceBId, conf.traceAId)) {
+          bridgedAny = true;
+          break;
+        }
+      }
+      if (!bridgedAny) break;
     }
   }
 
   return {
     traces: workingTraces,
     vias: workingVias,
-    remainingConflicts: detectTraceConflicts(workingTraces),
+    placed: workingPlaced,
+    remainingConflicts: detectTraceConflicts(workingTraces, workingPlaced, config),
     fixedCount,
+    addedJumpersCount,
   };
 }

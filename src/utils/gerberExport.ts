@@ -23,6 +23,18 @@ function getMountingHolePositions(config: BoardConfig) {
   ];
 }
 
+function getPadDimensions(pin: { padMm: number; padW?: number; padH?: number; drillMm: number }, rotation: 0 | 90 | 180 | 270) {
+  const isSmd = pin.drillMm === 0;
+  const rawW = pin.padW ?? pin.padMm;
+  const rawH = pin.padH ?? pin.padMm;
+  const rot90 = rotation === 90 || rotation === 270;
+  return {
+    isSmd,
+    w: rot90 ? rawH : rawW,
+    h: rot90 ? rawW : rawH,
+  };
+}
+
 function buildCopperLayerGerber(
   layerName: 'F.Cu' | 'B.Cu',
   routed: RoutedBoard,
@@ -36,11 +48,18 @@ function buildCopperLayerGerber(
     '%LPD*%',
   ];
 
-  // Collect unique circular aperture sizes (pads + trace widths)
   const apertureMap = new Map<string, number>();
   let nextCode = 10;
-  const getAperture = (diamMm: number): number => {
-    const key = diamMm.toFixed(3);
+  const getCircleAperture = (diamMm: number): number => {
+    const key = `C,${diamMm.toFixed(3)}`;
+    const existing = apertureMap.get(key);
+    if (existing) return existing;
+    const code = nextCode++;
+    apertureMap.set(key, code);
+    return code;
+  };
+  const getRectAperture = (wMm: number, hMm: number): number => {
+    const key = `R,${wMm.toFixed(3)}X${hMm.toFixed(3)}`;
     const existing = apertureMap.get(key);
     if (existing) return existing;
     const code = nextCode++;
@@ -48,47 +67,151 @@ function buildCopperLayerGerber(
     return code;
   };
 
-  // Pre-register pad diameters, via diameters, and trace widths
-  const pads: Array<{ x: number; y: number; diam: number }> = [];
+  const smdLayer: 'F.Cu' | 'B.Cu' = config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+  const clr = 0.5;
+
+  // Collect pads belonging to this copper layer (THT on both, SMD only on smdLayer)
+  const pads: Array<{
+    x: number;
+    y: number;
+    code: number;
+    isGnd: boolean;
+    clrCode: number;
+    rClr: number;
+  }> = [];
+
   for (const comp of routed.placed) {
     const def = CATALOG_MAP[comp.defId];
     if (!def) continue;
     for (const pin of def.pins) {
+      const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
+      if (isSmd && layerName !== smdLayer) continue;
       const pos = getPinWorldPos(comp, pin);
-      // Invert Y for Gerber standard bottom-left origin
       const gy = config.heightMm - pos.y;
-      pads.push({ x: pos.x, y: gy, diam: pin.padMm });
-      getAperture(pin.padMm);
+      const code = isSmd || pin.padShape === 'rect'
+        ? getRectAperture(w, h)
+        : getCircleAperture(pin.padMm);
+      const isGnd = pin.type === 'gnd';
+      const rClr = Math.max(w, h) / 2 + clr;
+      const clrCode = isGnd
+        ? getCircleAperture(rClr * 2)
+        : isSmd || pin.padShape === 'rect'
+        ? getRectAperture(w + clr * 2, h + clr * 2)
+        : getCircleAperture(pin.padMm + clr * 2);
+
+      pads.push({ x: pos.x, y: gy, code, isGnd, clrCode, rClr });
     }
   }
 
+  const vias: Array<{ x: number; y: number; code: number; isGnd: boolean; clrCode: number }> = [];
   for (const via of routed.vias) {
     const gy = config.heightMm - via.yMm;
-    pads.push({ x: via.xMm, y: gy, diam: via.padMm });
-    getAperture(via.padMm);
+    const isGnd = via.netName === 'GND';
+    vias.push({
+      x: via.xMm,
+      y: gy,
+      code: getCircleAperture(via.padMm),
+      isGnd,
+      clrCode: getCircleAperture(via.padMm + clr * 2),
+    });
   }
 
   const layerTraces = routed.traces.filter((t) => t.layer === layerName);
   for (const tr of layerTraces) {
-    getAperture(tr.widthMm);
+    getCircleAperture(tr.widthMm);
+    if (config.groundPlane && tr.netType !== 'gnd') {
+      getCircleAperture(tr.widthMm + clr * 2);
+    }
   }
+
+  const spokeCode = config.groundPlane ? getCircleAperture(0.48) : 0;
+  const mhClrCode =
+    config.groundPlane && config.mountingHoles ? getCircleAperture(5.8) : 0;
 
   // Emit aperture definitions
-  for (const [diamStr, code] of apertureMap.entries()) {
-    lines.push(`%ADD${code}C,${diamStr}*%`);
+  for (const [spec, code] of apertureMap.entries()) {
+    lines.push(`%ADD${code}${spec}*%`);
   }
 
-  // Flash pads (THT pads appear on both F.Cu and B.Cu)
+  // Optional Perimeter Ground Plane (Plat Ground / Copper Pour)
+  if (config.groundPlane && config.widthMm > 4 && config.heightMm > 4) {
+    const x1 = 1.1;
+    const y1 = 1.1;
+    const x2 = config.widthMm - 1.1;
+    const y2 = config.heightMm - 1.1;
+
+    lines.push('%LPD*%');
+    lines.push('G36*');
+    lines.push(`X${fmtGerberCoord(x1)}Y${fmtGerberCoord(y1)}D02*`);
+    lines.push(`X${fmtGerberCoord(x2)}Y${fmtGerberCoord(y1)}D01*`);
+    lines.push(`X${fmtGerberCoord(x2)}Y${fmtGerberCoord(y2)}D01*`);
+    lines.push(`X${fmtGerberCoord(x1)}Y${fmtGerberCoord(y2)}D01*`);
+    lines.push(`X${fmtGerberCoord(x1)}Y${fmtGerberCoord(y1)}D01*`);
+    lines.push('G37*');
+
+    // Clear isolation cutouts (%LPC*%) around non-GND traces, pads, vias, and M3 holes
+    lines.push('%LPC*%');
+    for (const tr of layerTraces) {
+      if (tr.netType === 'gnd' || tr.points.length < 2) continue;
+      const clrCode = getCircleAperture(tr.widthMm + clr * 2);
+      lines.push(`D${clrCode}*`);
+      tr.points.forEach((pt, idx) => {
+        const gy = config.heightMm - pt.y;
+        const op = idx === 0 ? 'D02' : 'D01';
+        lines.push(`X${fmtGerberCoord(pt.x)}Y${fmtGerberCoord(gy)}${op}*`);
+      });
+    }
+
+    for (const pad of pads) {
+      lines.push(`D${pad.clrCode}*`);
+      lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y)}D03*`);
+    }
+
+    for (const via of vias) {
+      if (via.isGnd) continue;
+      lines.push(`D${via.clrCode}*`);
+      lines.push(`X${fmtGerberCoord(via.x)}Y${fmtGerberCoord(via.y)}D03*`);
+    }
+
+    if (config.mountingHoles && mhClrCode) {
+      lines.push(`D${mhClrCode}*`);
+      for (const mh of getMountingHolePositions(config)) {
+        const gy = config.heightMm - mh.y;
+        lines.push(`X${fmtGerberCoord(mh.x)}Y${fmtGerberCoord(gy)}D03*`);
+      }
+    }
+
+    // Switch back to Dark polarity and draw Thermal Relief spokes on GND pads
+    lines.push('%LPD*%');
+    if (spokeCode) {
+      lines.push(`D${spokeCode}*`);
+      for (const pad of pads) {
+        if (!pad.isGnd) continue;
+        const arm = pad.rClr + 0.3;
+        lines.push(`X${fmtGerberCoord(pad.x - arm)}Y${fmtGerberCoord(pad.y)}D02*`);
+        lines.push(`X${fmtGerberCoord(pad.x + arm)}Y${fmtGerberCoord(pad.y)}D01*`);
+        lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y - arm)}D02*`);
+        lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y + arm)}D01*`);
+      }
+    }
+  }
+
+  // Flash pads
   for (const pad of pads) {
-    const code = getAperture(pad.diam);
-    lines.push(`D${code}*`);
+    lines.push(`D${pad.code}*`);
     lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y)}D03*`);
+  }
+
+  // Flash vias
+  for (const via of vias) {
+    lines.push(`D${via.code}*`);
+    lines.push(`X${fmtGerberCoord(via.x)}Y${fmtGerberCoord(via.y)}D03*`);
   }
 
   // Draw copper traces
   for (const tr of layerTraces) {
     if (tr.points.length < 2) continue;
-    const code = getAperture(tr.widthMm);
+    const code = getCircleAperture(tr.widthMm);
     lines.push(`D${code}*`);
     tr.points.forEach((pt, idx) => {
       const gy = config.heightMm - pt.y;
@@ -115,8 +238,16 @@ function buildMaskLayerGerber(
 
   const apertureMap = new Map<string, number>();
   let nextCode = 10;
-  const getAperture = (diamMm: number): number => {
-    const key = diamMm.toFixed(3);
+  const getCircleAperture = (diamMm: number): number => {
+    const key = `C,${diamMm.toFixed(3)}`;
+    const existing = apertureMap.get(key);
+    if (existing) return existing;
+    const code = nextCode++;
+    apertureMap.set(key, code);
+    return code;
+  };
+  const getRectAperture = (wMm: number, hMm: number): number => {
+    const key = `R,${wMm.toFixed(3)}X${hMm.toFixed(3)}`;
     const existing = apertureMap.get(key);
     if (existing) return existing;
     const code = nextCode++;
@@ -124,25 +255,28 @@ function buildMaskLayerGerber(
     return code;
   };
 
-  const openings: Array<{ x: number; y: number; diam: number }> = [];
+  const smdMaskLayer: 'F.Mask' | 'B.Mask' = config.copperMode === '1-layer' ? 'B.Mask' : 'F.Mask';
+  const openings: Array<{ x: number; y: number; code: number }> = [];
   for (const comp of routed.placed) {
     const def = CATALOG_MAP[comp.defId];
     if (!def) continue;
     for (const pin of def.pins) {
+      const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
+      if (isSmd && layerName !== smdMaskLayer) continue;
       const pos = getPinWorldPos(comp, pin);
-      const maskDiam = pin.padMm + 0.15;
-      openings.push({ x: pos.x, y: config.heightMm - pos.y, diam: maskDiam });
-      getAperture(maskDiam);
+      const code = isSmd
+        ? getRectAperture(w + 0.15, h + 0.15)
+        : getCircleAperture(pin.padMm + 0.15);
+      openings.push({ x: pos.x, y: config.heightMm - pos.y, code });
     }
   }
 
-  for (const [diamStr, code] of apertureMap.entries()) {
-    lines.push(`%ADD${code}C,${diamStr}*%`);
+  for (const [spec, code] of apertureMap.entries()) {
+    lines.push(`%ADD${code}${spec}*%`);
   }
 
   for (const op of openings) {
-    const code = getAperture(op.diam);
-    lines.push(`D${code}*`);
+    lines.push(`D${op.code}*`);
     lines.push(`X${fmtGerberCoord(op.x)}Y${fmtGerberCoord(op.y)}D03*`);
   }
 
@@ -276,6 +410,7 @@ export async function exportGerberZip(routed: RoutedBoard, config: BoardConfig):
       `Project: ${config.projectName}`,
       `Dimensions: ${config.widthMm}mm x ${config.heightMm}mm`,
       `Layers: ${config.copperMode === '1-layer' ? '1-Layer (Bottom Copper)' : '2-Layer (Top + Bottom Copper)'}`,
+      `Ground Plane: ${config.groundPlane ? 'Enabled (Perimeter Copper Pour + Thermal Relief)' : 'Disabled'}`,
       `Thickness: 1.6mm FR4`,
       `Format: Gerber RS-274X (4.6 Metric) + Excellon Drill`,
       `Components Placed: ${routed.placed.length}`,
@@ -295,11 +430,6 @@ function buildSingleLayerTonerGroup(
   offsetY: number
 ): string[] {
   const parts: string[] = [];
-  // For toner transfer:
-  // If mirrorToner is enabled, Bottom (B.Cu) or Top (F.Cu) mirrors horizontally according to user toggle.
-  // Specifically, in dual-layer toner transfer, ironing onto Top Copper requires F.Cu mirrored relative to top view,
-  // whereas ironing onto Bottom Copper (after flipping board) requires B.Cu un-mirrored relative to top view (or mirrored if printing directly from bottom view).
-  // Here we apply config.mirrorToner cleanly so user has deterministic control, and label each sheet explicitly.
   const shouldMirror =
     config.copperMode === '2-layer' && config.printLayerMode === 'both'
       ? layer === 'F.Cu'
@@ -329,6 +459,78 @@ function buildSingleLayerTonerGroup(
 
   // ONLY traces belonging to this copper layer!
   const layerTraces = routed.traces.filter((t) => t.layer === layer);
+  const smdLayer: 'F.Cu' | 'B.Cu' = config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+
+  // Perimeter Ground Plane (Plat Ground) with Isolation Clearance & Thermal Reliefs
+  if (config.groundPlane && config.widthMm > 4 && config.heightMm > 4) {
+    const clr = 0.5;
+    const maskId = `export-toner-gnd-${layer.replace('.', '')}-${Math.round(offsetX)}-${Math.round(offsetY)}`;
+    const pourW = Math.max(1, config.widthMm - 2.2);
+    const pourH = Math.max(1, config.heightMm - 2.2);
+    parts.push('<defs>');
+    parts.push(`<mask id="${maskId}">`);
+    parts.push(
+      `<rect x="${(offsetX + 1.1).toFixed(3)}" y="${(offsetY + 1.1).toFixed(3)}" width="${pourW.toFixed(3)}" height="${pourH.toFixed(3)}" rx="0.9" fill="#ffffff" />`
+    );
+
+    for (const tr of layerTraces) {
+      if (tr.netType === 'gnd' || tr.points.length < 2) continue;
+      const d = tr.points
+        .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${tx(pt.x).toFixed(3)} ${ty(pt.y).toFixed(3)}`)
+        .join(' ');
+      parts.push(
+        `<path d="${d}" fill="none" stroke="#000000" stroke-width="${(tr.widthMm + clr * 2).toFixed(3)}" stroke-linecap="round" stroke-linejoin="round" />`
+      );
+    }
+
+    for (const comp of routed.placed) {
+      const def = CATALOG_MAP[comp.defId];
+      if (!def) continue;
+      for (const pin of def.pins) {
+        const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
+        if (isSmd && layer !== smdLayer) continue;
+        const pos = getPinWorldPos(comp, pin);
+        const px = tx(pos.x);
+        const py = ty(pos.y);
+        if (pin.type === 'gnd') {
+          const rClr = Math.max(w, h) / 2 + clr;
+          parts.push(`<circle cx="${px.toFixed(3)}" cy="${py.toFixed(3)}" r="${rClr.toFixed(3)}" fill="#000000" />`);
+          parts.push(`<line x1="${(px - rClr - 0.3).toFixed(3)}" y1="${py.toFixed(3)}" x2="${(px + rClr + 0.3).toFixed(3)}" y2="${py.toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
+          parts.push(`<line x1="${px.toFixed(3)}" y1="${(py - rClr - 0.3).toFixed(3)}" x2="${px.toFixed(3)}" y2="${(py + rClr + 0.3).toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
+        } else if (isSmd || pin.padShape === 'rect') {
+          parts.push(
+            `<rect x="${(px - w / 2 - clr).toFixed(3)}" y="${(py - h / 2 - clr).toFixed(3)}" width="${(w + clr * 2).toFixed(3)}" height="${(h + clr * 2).toFixed(3)}" rx="0.35" fill="#000000" />`
+          );
+        } else {
+          parts.push(
+            `<circle cx="${px.toFixed(3)}" cy="${py.toFixed(3)}" r="${(pin.padMm / 2 + clr).toFixed(3)}" fill="#000000" />`
+          );
+        }
+      }
+    }
+
+    for (const via of routed.vias) {
+      if (via.netName === 'GND') continue;
+      parts.push(
+        `<circle cx="${tx(via.xMm).toFixed(3)}" cy="${ty(via.yMm).toFixed(3)}" r="${(via.padMm / 2 + clr).toFixed(3)}" fill="#000000" />`
+      );
+    }
+
+    if (config.mountingHoles) {
+      for (const mh of getMountingHolePositions(config)) {
+        parts.push(
+          `<circle cx="${tx(mh.x).toFixed(3)}" cy="${ty(mh.y).toFixed(3)}" r="2.9" fill="#000000" />`
+        );
+      }
+    }
+
+    parts.push('</mask>');
+    parts.push('</defs>');
+    parts.push(
+      `<rect x="${(offsetX + 1.1).toFixed(3)}" y="${(offsetY + 1.1).toFixed(3)}" width="${pourW.toFixed(3)}" height="${pourH.toFixed(3)}" rx="0.9" fill="#000000" mask="url(#${maskId})" />`
+    );
+  }
+
   for (const tr of layerTraces) {
     if (tr.points.length < 2) continue;
     const d = tr.points
@@ -339,19 +541,27 @@ function buildSingleLayerTonerGroup(
     );
   }
 
-  // THT Component Pads (present on both Top and Bottom copper)
+  // THT & SMD Component Pads (THT on both layers, SMD only on active SMD layer)
   for (const comp of routed.placed) {
     const def = CATALOG_MAP[comp.defId];
     if (!def) continue;
     for (const pin of def.pins) {
+      const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
+      if (isSmd && layer !== smdLayer) continue;
       const pos = getPinWorldPos(comp, pin);
       const cx = tx(pos.x);
       const cy = ty(pos.y);
-      parts.push(`<circle cx="${cx.toFixed(3)}" cy="${cy.toFixed(3)}" r="${(pin.padMm / 2).toFixed(3)}" fill="#000000" />`);
-      if (config.showDrillGuides && pin.drillMm > 0) {
+      if (isSmd) {
         parts.push(
-          `<circle cx="${cx.toFixed(3)}" cy="${cy.toFixed(3)}" r="${Math.min(0.32, pin.drillMm * 0.35).toFixed(3)}" fill="#ffffff" />`
+          `<rect x="${(cx - w / 2).toFixed(3)}" y="${(cy - h / 2).toFixed(3)}" width="${w.toFixed(3)}" height="${h.toFixed(3)}" rx="0.15" fill="#000000" />`
         );
+      } else {
+        parts.push(`<circle cx="${cx.toFixed(3)}" cy="${cy.toFixed(3)}" r="${(pin.padMm / 2).toFixed(3)}" fill="#000000" />`);
+        if (config.showDrillGuides && pin.drillMm > 0) {
+          parts.push(
+            `<circle cx="${cx.toFixed(3)}" cy="${cy.toFixed(3)}" r="${Math.min(0.32, pin.drillMm * 0.35).toFixed(3)}" fill="#ffffff" />`
+          );
+        }
       }
     }
   }
