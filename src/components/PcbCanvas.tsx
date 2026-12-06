@@ -9,33 +9,46 @@ import {
   FileJson,
   FlipHorizontal2,
   GitBranch,
+  Hand,
+  Loader2,
+  Lock,
   Maximize2,
   MousePointer,
   PenTool,
   Printer,
+  RotateCcw,
   RotateCw,
+  Scan,
+  Sparkles,
   Spline,
+  Tag,
   Trash2,
+  Type,
+  Unlock,
   Wand2,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { CATALOG_MAP } from '../data/catalog';
+import { resolveComponentDef } from '../data/catalog';
 import {
   BoardConfig,
+  BoardTextAnnotation,
   NetConnection,
   PcbToolMode,
   PinDef,
   PlacedComponent,
   PointMm,
   RoutedBoard,
+  SimComponentState,
+  SimulationScenario,
   SolderMaskColor,
   TraceConflict,
   TraceSegment,
   ViewMode,
 } from '../types/pcb';
-import { getPinWorldPos, getRotatedDims } from '../utils/autoRouter';
+import { getPinWorldPos, getRotatedDims, isGndPin } from '../utils/autoRouter';
 import {
   downloadPngFromSvgString,
   downloadSvgElement,
@@ -53,6 +66,10 @@ interface PcbCanvasProps {
   drawLayer: 'F.Cu' | 'B.Cu';
   conflicts: TraceConflict[];
   fixNotice: string | null;
+  simActive?: boolean;
+  simScenario?: SimulationScenario;
+  simStates?: Record<string, SimComponentState>;
+  isValidatingAi?: boolean;
   onSelectComponent: (uid: string | null) => void;
   onSelectTrace: (traceId: string | null) => void;
   onChangeToolMode: (tool: PcbToolMode) => void;
@@ -69,7 +86,19 @@ interface PcbCanvasProps {
   onUpdateTrace: (traceId: string, patch: Partial<TraceSegment>) => void;
   onDeleteTrace: (traceId: string) => void;
   onFixConflicts: () => void;
+  onToggleSim?: () => void;
+  onRunAiRouteValidate?: () => void;
+  onInteractionStart?: () => void;
+  onInteractionEnd?: () => void;
   onJumpToView: (view: ViewMode, subTab?: 'mermaid' | 'json') => void;
+  boardTexts?: BoardTextAnnotation[];
+  selectedTextId?: string | null;
+  onSelectText?: (id: string | null) => void;
+  onUpdateComponentTag?: (uid: string, customTag: string) => void;
+  onToggleLockComponent?: (uid: string) => void;
+  onAddBoardText?: (xMm: number, yMm: number, text: string) => void;
+  onUpdateBoardText?: (id: string, patch: Partial<BoardTextAnnotation>) => void;
+  onDeleteBoardText?: (id: string) => void;
 }
 
 const MASK_PALETTE: Record<SolderMaskColor, { bg: string; border: string; grid: string }> = {
@@ -87,6 +116,8 @@ function getNetColor(netType: string, mode: 'pcb' | 'wiring', layer?: 'F.Cu' | '
   }
   // Wiring diagram color standard
   switch (netType) {
+    case 'power_12v':
+      return '#fb7185';
     case 'power_5v':
       return '#ef4444';
     case 'power_3v3':
@@ -104,6 +135,8 @@ function getNetColor(netType: string, mode: 'pcb' | 'wiring', layer?: 'F.Cu' | '
 
 function pinTypeToNetType(pinType: PinDef['type']): NetConnection['netType'] {
   switch (pinType) {
+    case 'power_12v':
+      return 'power_12v';
     case 'power_5v':
       return 'power_5v';
     case 'power_3v3':
@@ -130,6 +163,10 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   drawLayer,
   conflicts,
   fixNotice,
+  simActive = false,
+  simScenario,
+  simStates,
+  isValidatingAi = false,
   onSelectComponent,
   onSelectTrace,
   onChangeToolMode,
@@ -141,14 +178,42 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   onUpdateTrace,
   onDeleteTrace,
   onFixConflicts,
+  onToggleSim,
+  onRunAiRouteValidate,
+  onInteractionStart,
+  onInteractionEnd,
   onJumpToView,
+  boardTexts = [],
+  selectedTextId = null,
+  onSelectText,
+  onUpdateComponentTag,
+  onToggleLockComponent,
+  onAddBoardText,
+  onUpdateBoardText,
+  onDeleteBoardText,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const inlineTextInputRef = useRef<HTMLInputElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanMode, setIsPanMode] = useState(false);
+  const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [cursorMm, setCursorMm] = useState<PointMm>({ x: 0, y: 0 });
   const [hoveredNet, setHoveredNet] = useState<string | null>(null);
   const [hoveredTraceId, setHoveredTraceId] = useState<string | null>(null);
+
+  // Inline PCB text / component value-tag prompt overlay
+  const [editingText, setEditingText] = useState<{
+    kind: 'comp' | 'boardText' | 'newBoardText';
+    uid?: string;
+    id?: string;
+    xMm?: number;
+    yMm?: number;
+    title: string;
+    placeholder: string;
+    value: string;
+  } | null>(null);
 
   // Interactive polyline drawing state
   const [drawingPoints, setDrawingPoints] = useState<PointMm[]>([]);
@@ -163,8 +228,9 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   } | null>(null);
 
   const [dragState, setDragState] = useState<{
-    type: 'comp' | 'pan' | 'resize-r' | 'resize-b' | 'resize-br' | 'trace-vertex';
+    type: 'comp' | 'board-text' | 'pan' | 'resize-r' | 'resize-b' | 'resize-br' | 'trace-vertex';
     uid?: string;
+    textId?: string;
     traceId?: string;
     vertexIdx?: number;
     startClientX: number;
@@ -192,6 +258,36 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   // Constant physical scale so resizing the PCB never shrinks or enlarges parts inside it
   const pxPerMm = 5.4 * zoom;
 
+  const clampZoom = (val: number) => Math.max(0.3, Math.min(4.0, Number(val.toFixed(2))));
+
+  const handleZoomIn = () => {
+    setZoom((z) => clampZoom(z + 0.15));
+  };
+
+  const handleZoomOut = () => {
+    setZoom((z) => clampZoom(z - 0.15));
+  };
+
+  const handleResetView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const handleFitToView = () => {
+    const el = viewportRef.current;
+    if (!el) {
+      handleResetView();
+      return;
+    }
+    const availW = Math.max(180, el.clientWidth - 72);
+    const availH = Math.max(180, el.clientHeight - 72);
+    const baseW = viewW * 5.4;
+    const baseH = viewH * 5.4;
+    const fitZoom = clampZoom(Math.min(availW / baseW, availH / baseH));
+    setZoom(fitZoom);
+    setPan({ x: 0, y: 0 });
+  };
+
   const findSnapTarget = (raw: PointMm, allowPinSnap = true) => {
     if (allowPinSnap) {
       let bestDist = 1.45;
@@ -203,7 +299,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       } | null = null;
 
       for (const comp of routed.placed) {
-        const def = CATALOG_MAP[comp.defId];
+        const def = resolveComponentDef(comp);
         if (!def) continue;
         for (const pin of def.pins) {
           const pos = getPinWorldPos(comp, pin);
@@ -276,20 +372,128 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     }
   }, [toolMode, mode]);
 
+  // Mouse wheel Zoom In / Zoom Out inside PCB workspace
   useEffect(() => {
-    if (mode !== 'pcb') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.shiftKey) return; // Allow Shift+Wheel for regular scroll if desired
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.12 : -0.12;
+      setZoom((z) => clampZoom(z + delta));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
+  useEffect(() => {
+    if (editingText) {
+      window.setTimeout(() => {
+        inlineTextInputRef.current?.focus();
+        inlineTextInputRef.current?.select();
+      }, 0);
+    }
+  }, [editingText]);
+
+  const openCompTagEditor = (comp: PlacedComponent) => {
+    setEditingText({
+      kind: 'comp',
+      uid: comp.uid,
+      title: `Tag / Nilai Komponen ${comp.designator} (${comp.label})`,
+      placeholder: 'Contoh: 10kΩ, 470µF 16V, LED Power, Relay Pompa',
+      value: comp.customTag ?? '',
+    });
+  };
+
+  const openBoardTextEditor = (bt: BoardTextAnnotation) => {
+    setEditingText({
+      kind: 'boardText',
+      id: bt.id,
+      title: 'Edit Teks Silkscreen PCB',
+      placeholder: 'Masukkan label teks PCB...',
+      value: bt.text,
+    });
+  };
+
+  const commitInlineText = () => {
+    if (!editingText) return;
+    const trimmed = editingText.value.trim();
+    if (editingText.kind === 'comp' && editingText.uid) {
+      onUpdateComponentTag?.(editingText.uid, trimmed.slice(0, 40));
+    } else if (editingText.kind === 'boardText' && editingText.id) {
+      if (trimmed) {
+        onUpdateBoardText?.(editingText.id, { text: trimmed.slice(0, 60) });
+      } else {
+        onDeleteBoardText?.(editingText.id);
+      }
+    } else if (
+      editingText.kind === 'newBoardText' &&
+      editingText.xMm !== undefined &&
+      editingText.yMm !== undefined
+    ) {
+      if (trimmed) {
+        onAddBoardText?.(editingText.xMm, editingText.yMm, trimmed.slice(0, 60));
+      }
+    }
+    setEditingText(null);
+  };
+
+  // Keyboard shortcuts for Zoom (+, -, 0), Text tool (T), & temporary Space-Pan across canvas views
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.code === 'Space' && !e.repeat) {
+        e.preventDefault();
+        setIsSpacePressed(true);
+        return;
+      }
+
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setZoom((z) => clampZoom(z + 0.15));
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        setZoom((z) => clampZoom(z - 0.15));
+        return;
+      }
+      if (e.key === '0' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+        return;
+      }
+
+      if (mode !== 'pcb') return;
+      if ((e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        onChangeToolMode(toolMode === 'text' ? 'select' : 'text');
+        return;
+      }
+      if ((e.key === 'l' || e.key === 'L') && !e.ctrlKey && !e.metaKey && !e.altKey && selectedUid) {
+        e.preventDefault();
+        onToggleLockComponent?.(selectedUid);
+        return;
+      }
       if (e.key === 'Escape') {
-        if (drawingPoints.length > 0) {
+        if (editingText) {
+          setEditingText(null);
+        } else if (isPanMode) {
+          setIsPanMode(false);
+        } else if (drawingPoints.length > 0) {
           cancelDrawing();
         } else if (toolMode !== 'select') {
           onChangeToolMode('select');
         } else {
           onSelectTrace(null);
           onSelectComponent(null);
+          onSelectText?.(null);
         }
       } else if (e.key === 'Enter' && toolMode === 'draw' && drawingPoints.length >= 2) {
         e.preventDefault();
@@ -297,11 +501,41 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTraceId) {
         e.preventDefault();
         onDeleteTrace(selectedTraceId);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTextId) {
+        e.preventDefault();
+        onDeleteBoardText?.(selectedTextId);
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setIsSpacePressed(false);
+      }
+    };
+
+    const onBlur = () => setIsSpacePressed(false);
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, toolMode, drawingPoints, selectedTraceId, drawLayer, config.copperMode]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    mode,
+    toolMode,
+    drawingPoints,
+    selectedUid,
+    selectedTraceId,
+    selectedTextId,
+    drawLayer,
+    config.copperMode,
+    isPanMode,
+    editingText,
+    onToggleLockComponent,
+  ]);
 
   const clientToMm = (clientX: number, clientY: number): PointMm => {
     const svg = svgRef.current;
@@ -315,7 +549,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   };
 
   const handlePointerDownSvg = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+    if (e.button === 1 || (e.button === 0 && (e.altKey || isPanMode || isSpacePressed))) {
       setDragState({
         type: 'pan',
         startClientX: e.clientX,
@@ -359,9 +593,34 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       return;
     }
 
+    if (mode === 'pcb' && toolMode === 'text' && e.button === 0) {
+      const rawMm = clientToMm(e.clientX, e.clientY);
+      const sx = Math.max(
+        3,
+        Math.min(config.widthMm - 3, Math.round(rawMm.x / 0.5) * 0.5)
+      );
+      const sy = Math.max(
+        3,
+        Math.min(config.heightMm - 3, Math.round(rawMm.y / 0.5) * 0.5)
+      );
+      onSelectComponent(null);
+      onSelectTrace(null);
+      onSelectText?.(null);
+      setEditingText({
+        kind: 'newBoardText',
+        xMm: Number(sx.toFixed(2)),
+        yMm: Number(sy.toFixed(2)),
+        title: `Tambah Teks di Papan (${sx.toFixed(1)}, ${sy.toFixed(1)} mm)`,
+        placeholder: 'Contoh: 12V IN, v1.0, SENSOR A, GND',
+        value: '',
+      });
+      return;
+    }
+
     if (e.target === svgRef.current) {
       onSelectComponent(null);
       onSelectTrace(null);
+      onSelectText?.(null);
     }
   };
 
@@ -369,6 +628,10 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     e: React.PointerEvent<SVGGElement>,
     comp: PlacedComponent
   ) => {
+    if (e.button === 1 || e.altKey || isPanMode || isSpacePressed) {
+      // Allow drag-pan even when clicking directly on top of a component
+      return;
+    }
     if (mode === 'pcb' && toolMode === 'draw') {
       // Let draw clicks bubble to SVG so user can click directly onto component pins
       return;
@@ -376,9 +639,20 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     if (mode === 'pcb' && toolMode === 'delete') {
       return;
     }
+    if (mode === 'pcb' && toolMode === 'text') {
+      e.stopPropagation();
+      onSelectComponent(comp.uid);
+      onSelectTrace(null);
+      onSelectText?.(null);
+      openCompTagEditor(comp);
+      return;
+    }
     e.stopPropagation();
     onSelectComponent(comp.uid);
+    onSelectText?.(null);
     if (mode !== 'pcb' || toolMode !== 'select') return;
+    if (comp.locked) return;
+    onInteractionStart?.();
     setDragState({
       type: 'comp',
       uid: comp.uid,
@@ -389,10 +663,46 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     });
   };
 
+  const handlePointerDownBoardText = (
+    e: React.PointerEvent<SVGGElement>,
+    bt: BoardTextAnnotation
+  ) => {
+    if (e.button === 1 || e.altKey || isPanMode || isSpacePressed) {
+      return;
+    }
+    if (mode !== 'pcb' || toolMode === 'draw') return;
+    e.stopPropagation();
+    if (toolMode === 'delete') {
+      onDeleteBoardText?.(bt.id);
+      return;
+    }
+    if (toolMode === 'text') {
+      onSelectText?.(bt.id);
+      openBoardTextEditor(bt);
+      return;
+    }
+    onSelectText?.(bt.id);
+    onSelectComponent(null);
+    onSelectTrace(null);
+    if (toolMode !== 'select') return;
+    onInteractionStart?.();
+    setDragState({
+      type: 'board-text',
+      textId: bt.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: bt.xMm,
+      origY: bt.yMm,
+    });
+  };
+
   const handlePointerDownTrace = (
     e: React.PointerEvent<SVGPathElement>,
     tr: TraceSegment
   ) => {
+    if (e.button === 1 || e.altKey || isPanMode || isSpacePressed) {
+      return;
+    }
     if (mode !== 'pcb' || toolMode === 'draw') return;
     e.stopPropagation();
     if (toolMode === 'delete') {
@@ -410,6 +720,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   ) => {
     e.stopPropagation();
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    onInteractionStart?.();
     setDragState({
       type: 'trace-vertex',
       traceId,
@@ -428,6 +739,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     midPt: PointMm
   ) => {
     e.stopPropagation();
+    onInteractionStart?.();
     const nextPts = [
       ...tr.points.slice(0, afterIdx + 1),
       midPt,
@@ -451,6 +763,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   ) => {
     e.stopPropagation();
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    onInteractionStart?.();
     setDragState({
       type: resizeType,
       startClientX: e.clientX,
@@ -525,9 +838,18 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       return;
     }
 
+    if (dragState.type === 'board-text' && dragState.textId) {
+      const nx = Math.round((dragState.origX + dxMm) / 0.5) * 0.5;
+      const ny = Math.round((dragState.origY + dyMm) / 0.5) * 0.5;
+      const clampedX = Math.max(2, Math.min(config.widthMm - 2, Number(nx.toFixed(2))));
+      const clampedY = Math.max(2, Math.min(config.heightMm - 2, Number(ny.toFixed(2))));
+      onUpdateBoardText?.(dragState.textId, { xMm: clampedX, yMm: clampedY });
+      return;
+    }
+
     if (dragState.type === 'comp' && dragState.uid) {
       const comp = routed.placed.find((c) => c.uid === dragState.uid);
-      const def = comp ? CATALOG_MAP[comp.defId] : undefined;
+      const def = comp ? resolveComponentDef(comp) : undefined;
       const dims = comp && def ? getRotatedDims(def, comp.rotation) : { widthMm: 10, heightMm: 10 };
 
       const gridSnap = 1.27;
@@ -541,6 +863,9 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    if (dragState && dragState.type !== 'pan') {
+      onInteractionEnd?.();
+    }
     setDragState(null);
   };
 
@@ -691,8 +1016,20 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   Edit Jalur
                 </button>
                 <button
+                  onClick={() => onChangeToolMode('text')}
+                  title="Input Teks & Tag Komponen (Shortcut: T) — klik komponen untuk tag nilai atau klik papan untuk teks silkscreen"
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                    toolMode === 'text'
+                      ? 'bg-emerald-500/20 text-emerald-300 font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Type className="w-3.5 h-3.5" />
+                  Teks / Tag
+                </button>
+                <button
                   onClick={() => onChangeToolMode('delete')}
-                  title="Hapus Jalur: klik jalur PCB untuk menghapus"
+                  title="Hapus Jalur / Teks: klik jalur atau teks PCB untuk menghapus"
                   className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
                     toolMode === 'delete'
                       ? 'bg-rose-500/20 text-rose-300 font-medium'
@@ -700,7 +1037,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   }`}
                 >
                   <Eraser className="w-3.5 h-3.5" />
-                  Hapus Jalur
+                  Hapus
                 </button>
               </div>
 
@@ -861,13 +1198,115 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 Plat Ground
               </button>
 
-              {selectedUid && (
+              <button
+                onClick={() =>
+                  onUpdateConfig(
+                    config.groundPlane && config.connectGndToPlane
+                      ? { connectGndToPlane: false }
+                      : { groundPlane: true, connectGndToPlane: true }
+                  )
+                }
+                title="Hubungkan otomatis semua port, pinout & GPIO berlambang GND langsung ke plat ground"
+                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  config.groundPlane && config.connectGndToPlane
+                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                GND ke Plat
+              </button>
+
+              {onRunAiRouteValidate && (
                 <button
-                  onClick={() => onRotateComponent(selectedUid)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap shrink-0"
+                  onClick={onRunAiRouteValidate}
+                  disabled={isValidatingAi || routed.placed.length === 0}
+                  title="Evaluasi dan optimasi routing PCB menggunakan Gemini AI"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border bg-indigo-500/15 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <RotateCw className="w-3.5 h-3.5" />
-                  Putar 90°
+                  {isValidatingAi ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {isValidatingAi ? 'AI Routing...' : 'AI Routing'}
+                </button>
+              )}
+
+              {onToggleSim && (
+                <button
+                  onClick={onToggleSim}
+                  disabled={routed.placed.length === 0}
+                  title="Aktifkan simulasi aliran arus & tegangan langsung di papan PCB"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                    simActive
+                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <Zap className={`w-3.5 h-3.5 ${simActive ? 'text-amber-300' : ''}`} />
+                  {simActive ? 'Simulasi: ON' : 'Simulasi: OFF'}
+                </button>
+              )}
+
+              {selectedUid && (() => {
+                const selectedCompObj = routed.placed.find((c) => c.uid === selectedUid);
+                const isLocked = Boolean(selectedCompObj?.locked);
+                return (
+                  <>
+                    <button
+                      onClick={() => onToggleLockComponent?.(selectedUid)}
+                      title={
+                        isLocked
+                          ? 'Buka kunci posisi komponen agar bisa digeser (L)'
+                          : 'Kunci posisi komponen agar tidak bergeser saat edit atau Susun Otomatis (L)'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        isLocked
+                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-amber-200'
+                      }`}
+                    >
+                      {isLocked ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <Unlock className="w-3.5 h-3.5" />
+                      )}
+                      {isLocked ? 'Terkunci' : 'Kunci'}
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (selectedCompObj) openCompTagEditor(selectedCompObj);
+                      }}
+                      title="Tag nilai atau teks pada komponen terpilih (contoh: 10kΩ, 470µF, LED Power)"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Tag className="w-3.5 h-3.5" />
+                      Tag Nilai
+                    </button>
+                    <button
+                      onClick={() => onRotateComponent(selectedUid)}
+                      disabled={isLocked}
+                      title={
+                        isLocked
+                          ? 'Komponen sedang terkunci — buka kunci untuk memutar'
+                          : 'Putar komponen 90°'
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      Putar 90°
+                    </button>
+                  </>
+                );
+              })()}
+
+              {selectedTextId && (
+                <button
+                  onClick={() => onDeleteBoardText?.(selectedTextId)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus Teks
                 </button>
               )}
 
@@ -953,6 +1392,23 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 Plat Ground
               </button>
               <button
+                onClick={() =>
+                  onUpdateConfig(
+                    config.groundPlane && config.connectGndToPlane
+                      ? { connectGndToPlane: false }
+                      : { groundPlane: true, connectGndToPlane: true }
+                  )
+                }
+                title="Hubungkan otomatis semua port, pinout & GPIO berlambang GND langsung ke plat ground"
+                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  config.groundPlane && config.connectGndToPlane
+                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                GND ke Plat
+              </button>
+              <button
                 onClick={handleDownloadTonerSvg}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
               >
@@ -995,32 +1451,44 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
             </>
           )}
 
-          {/* Zoom controls */}
+          {/* Zoom & Pan controls */}
           <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5 ml-1">
             <button
-              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+              onClick={() => setIsPanMode((p) => !p)}
+              className={`p-1 rounded transition-colors ${
+                isPanMode || isSpacePressed
+                  ? 'bg-cyan-500/20 text-cyan-300'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+              title="Geser Kanvas (atau tahan Space / klik tengah)"
+            >
+              <Hand className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={handleZoomOut}
               className="p-1 text-slate-400 hover:text-white rounded"
-              title="Perkecil"
+              title="Zoom Out (-)"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="px-1.5 text-xs font-mono-tabular text-slate-300">
-              {Math.round(zoom * 100)}%
-            </span>
             <button
-              onClick={() => setZoom((z) => Math.min(2.8, Number((z + 0.15).toFixed(2))))}
+              onClick={handleResetView}
+              className="px-1.5 text-xs font-mono-tabular text-slate-300 hover:text-cyan-300 rounded"
+              title="Klik untuk reset ke 100%"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              onClick={handleZoomIn}
               className="p-1 text-slate-400 hover:text-white rounded"
-              title="Perbesar"
+              title="Zoom In (+)"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => {
-                setZoom(1);
-                setPan({ x: 0, y: 0 });
-              }}
+              onClick={handleFitToView}
               className="p-1 text-slate-400 hover:text-white rounded"
-              title="Reset Tampilan"
+              title="Sesuaikan Layar (Fit to View)"
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
@@ -1028,38 +1496,78 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
         </div>
       </div>
 
-      {/* Main CAD / Paper Viewport */}
+      {/* Pinned Viewport Wrapper (keeps floating Zoom HUD & Legends stationary during scroll/zoom) */}
       <div
-        className={`relative flex-1 overflow-auto flex items-center justify-center ${
+        className={`relative flex-1 min-h-0 overflow-hidden ${
           isToner ? 'bg-slate-200 print-only-sheet' : isWiring ? 'bg-[#0C121E]' : 'bg-[#080B10]'
         }`}
       >
+        {/* Scrollable CAD / Paper Viewport */}
         <div
-          className="flex items-center justify-center p-6 min-w-full min-h-full"
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px)`,
-            transition: dragState ? 'none' : 'transform 120ms cubic-bezier(0.16, 1, 0.3, 1)',
+          ref={viewportRef}
+          onPointerDown={(e) => {
+            if (e.target === viewportRef.current || isPanMode || isSpacePressed || e.button === 1 || (e.button === 0 && e.altKey)) {
+              if (e.button === 1 || e.altKey || isPanMode || isSpacePressed) {
+                setDragState({
+                  type: 'pan',
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  origX: pan.x,
+                  origY: pan.y,
+                });
+              }
+            }
           }}
+          onPointerMove={(e) => {
+            if (dragState?.type === 'pan') {
+              setPan({
+                x: dragState.origX + (e.clientX - dragState.startClientX),
+                y: dragState.origY + (e.clientY - dragState.startClientY),
+              });
+            }
+          }}
+          onPointerUp={handlePointerUp}
+          className={`w-full h-full overflow-auto flex items-center justify-center ${
+            dragState?.type === 'pan'
+              ? 'cursor-grabbing'
+              : isPanMode || isSpacePressed
+              ? 'cursor-grab'
+              : ''
+          }`}
         >
-          <svg
-            ref={svgRef}
-            viewBox={`${-padMargin} ${-padMargin} ${viewW} ${viewH}`}
-            className={`select-none shrink-0 ${
-              mode === 'pcb'
-                ? toolMode === 'draw'
-                  ? 'cursor-crosshair'
-                  : toolMode === 'delete'
-                  ? 'cursor-not-allowed'
-                  : 'cursor-default'
-                : 'cursor-default'
-            } ${isToner ? 'shadow-xl bg-white' : ''}`}
+          <div
+            className="flex items-center justify-center p-6 min-w-full min-h-full"
             style={{
-              width: `${viewW * pxPerMm}px`,
-              height: `${viewH * pxPerMm}px`,
+              transform: `translate(${pan.x}px, ${pan.y}px)`,
+              transition: dragState ? 'none' : 'transform 120ms cubic-bezier(0.16, 1, 0.3, 1)',
             }}
-            onPointerDown={handlePointerDownSvg}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
+          >
+            <svg
+              ref={svgRef}
+              viewBox={`${-padMargin} ${-padMargin} ${viewW} ${viewH}`}
+              className={`select-none shrink-0 ${
+                dragState?.type === 'pan'
+                  ? 'cursor-grabbing'
+                  : isPanMode || isSpacePressed
+                  ? 'cursor-grab'
+                  : mode === 'pcb'
+                  ? toolMode === 'draw'
+                    ? 'cursor-crosshair'
+                    : toolMode === 'text'
+                    ? 'cursor-text'
+                    : toolMode === 'delete'
+                    ? 'cursor-not-allowed'
+                    : 'cursor-default'
+                  : 'cursor-default'
+              } ${isToner ? 'shadow-xl bg-white' : ''}`}
+              style={{
+                width: `${viewW * pxPerMm}px`,
+                height: `${viewH * pxPerMm}px`,
+              }}
+              onPointerDown={handlePointerDownSvg}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
             onPointerLeave={() => {
               handlePointerUp();
               setSnapPreview(null);
@@ -1182,11 +1690,12 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                           </g>
                         ))}
 
-                        {/* Perimeter Ground Pour (Plat Ground) with Isolation Clearance & Thermal Reliefs */}
+                        {/* Perimeter Ground Pour (Plat Ground) with Isolation Clearance & Optional GND-to-Plane Tie */}
                         {config.groundPlane && (() => {
                           const maskId = `toner-gnd-mask-${layer.replace('.', '')}`;
                           const smdLayer: 'F.Cu' | 'B.Cu' =
                             config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+                          const tieGndToPlane = config.groundPlane && config.connectGndToPlane;
                           const clr = 0.5;
                           return (
                             <g>
@@ -1200,8 +1709,33 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                     rx={0.9}
                                     fill="#ffffff"
                                   />
+                                  {tieGndToPlane &&
+                                    routed.placed.map((comp) => {
+                                      const def = resolveComponentDef(comp);
+                                      if (!def) return null;
+                                      const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+                                      return def.pins.map((pin) => {
+                                        if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                        if (!isGndPin(comp, pin)) return null;
+                                        const pos = getPinWorldPos(comp, pin);
+                                        const px = tx(pos.x);
+                                        const py = ty(pos.y);
+                                        const rawW = pin.padW ?? pin.padMm;
+                                        const rawH = pin.padH ?? pin.padMm;
+                                        const pw = isRot90 ? rawH : rawW;
+                                        const ph = isRot90 ? rawW : rawH;
+                                        const rClr = Math.max(pw, ph) / 2 + clr;
+                                        return (
+                                          <g key={`tgclr-${comp.uid}-${pin.id}`}>
+                                            <circle cx={px} cy={py} r={rClr} fill="#000000" />
+                                            <line x1={px - rClr - 0.15} y1={py} x2={px + rClr + 0.15} y2={py} stroke="#ffffff" strokeWidth={0.48} />
+                                            <line x1={px} y1={py - rClr - 0.15} x2={px} y2={py + rClr + 0.15} stroke="#ffffff" strokeWidth={0.48} />
+                                          </g>
+                                        );
+                                      });
+                                    })}
                                   {layerTraces
-                                    .filter((t) => t.netType !== 'gnd' && t.points.length >= 2)
+                                    .filter((t) => (!tieGndToPlane || t.netType !== 'gnd') && t.points.length >= 2)
                                     .map((tr) => {
                                       const d = tr.points
                                         .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${tx(pt.x)} ${ty(pt.y)}`)
@@ -1219,11 +1753,12 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                       );
                                     })}
                                   {routed.placed.map((comp) => {
-                                    const def = CATALOG_MAP[comp.defId];
+                                    const def = resolveComponentDef(comp);
                                     if (!def) return null;
                                     const isRot90 = comp.rotation === 90 || comp.rotation === 270;
                                     return def.pins.map((pin) => {
                                       if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                      if (tieGndToPlane && isGndPin(comp, pin)) return null;
                                       const pos = getPinWorldPos(comp, pin);
                                       const px = tx(pos.x);
                                       const py = ty(pos.y);
@@ -1231,16 +1766,6 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                       const rawH = pin.padH ?? pin.padMm;
                                       const pw = isRot90 ? rawH : rawW;
                                       const ph = isRot90 ? rawW : rawH;
-                                      if (pin.type === 'gnd') {
-                                        const rClr = Math.max(pw, ph) / 2 + clr;
-                                        return (
-                                          <g key={`tgclr-${comp.uid}-${pin.id}`}>
-                                            <circle cx={px} cy={py} r={rClr} fill="#000000" />
-                                            <line x1={px - rClr - 0.3} y1={py} x2={px + rClr + 0.3} y2={py} stroke="#ffffff" strokeWidth={0.48} />
-                                            <line x1={px} y1={py - rClr - 0.3} x2={px} y2={py + rClr + 0.3} stroke="#ffffff" strokeWidth={0.48} />
-                                          </g>
-                                        );
-                                      }
                                       if (pin.drillMm === 0 || pin.padShape === 'rect') {
                                         return (
                                           <rect
@@ -1266,7 +1791,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                     });
                                   })}
                                   {routed.vias
-                                    .filter((v) => v.netName !== 'GND')
+                                    .filter((v) => !(tieGndToPlane && v.netName === 'GND'))
                                     .map((via) => (
                                       <circle
                                         key={`tvclr-${via.id}`}
@@ -1334,7 +1859,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
                         {/* Layer-Aware Component Pads (THT on both sides; SMD only on smdLayer) */}
                         {routed.placed.map((comp) => {
-                          const def = CATALOG_MAP[comp.defId];
+                          const def = resolveComponentDef(comp);
                           if (!def) return null;
                           const smdLayer: 'F.Cu' | 'B.Cu' =
                             config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
@@ -1540,6 +2065,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                     config.copperMode === '2-layer' ? ['B.Cu', 'F.Cu'] : ['B.Cu'];
                   const smdLayer: 'F.Cu' | 'B.Cu' =
                     config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+                  const tieGndToPlane = config.groundPlane && config.connectGndToPlane;
                   const clr = 0.5;
 
                   return layersToPour.map((layer) => {
@@ -1565,8 +2091,31 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               rx={0.9}
                               fill="#ffffff"
                             />
+                            {tieGndToPlane &&
+                              routed.placed.map((comp) => {
+                                const def = resolveComponentDef(comp);
+                                if (!def) return null;
+                                const isRot90 = comp.rotation === 90 || comp.rotation === 270;
+                                return def.pins.map((pin) => {
+                                  if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                  if (!isGndPin(comp, pin)) return null;
+                                  const pos = getPinWorldPos(comp, pin);
+                                  const rawW = pin.padW ?? pin.padMm;
+                                  const rawH = pin.padH ?? pin.padMm;
+                                  const pw = isRot90 ? rawH : rawW;
+                                  const ph = isRot90 ? rawW : rawH;
+                                  const rClr = Math.max(pw, ph) / 2 + clr;
+                                  return (
+                                    <g key={`pgclr-${comp.uid}-${pin.id}`}>
+                                      <circle cx={pos.x} cy={pos.y} r={rClr} fill="#000000" />
+                                      <line x1={pos.x - rClr - 0.15} y1={pos.y} x2={pos.x + rClr + 0.15} y2={pos.y} stroke="#ffffff" strokeWidth={0.48} />
+                                      <line x1={pos.x} y1={pos.y - rClr - 0.15} x2={pos.x} y2={pos.y + rClr + 0.15} stroke="#ffffff" strokeWidth={0.48} />
+                                    </g>
+                                  );
+                                });
+                              })}
                             {layerTraces
-                              .filter((t) => t.netType !== 'gnd' && t.points.length >= 2)
+                              .filter((t) => (!tieGndToPlane || t.netType !== 'gnd') && t.points.length >= 2)
                               .map((tr) => {
                                 const d = tr.points
                                   .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`)
@@ -1584,26 +2133,17 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                 );
                               })}
                             {routed.placed.map((comp) => {
-                              const def = CATALOG_MAP[comp.defId];
+                              const def = resolveComponentDef(comp);
                               if (!def) return null;
                               const isRot90 = comp.rotation === 90 || comp.rotation === 270;
                               return def.pins.map((pin) => {
                                 if (pin.drillMm === 0 && layer !== smdLayer) return null;
+                                if (tieGndToPlane && isGndPin(comp, pin)) return null;
                                 const pos = getPinWorldPos(comp, pin);
                                 const rawW = pin.padW ?? pin.padMm;
                                 const rawH = pin.padH ?? pin.padMm;
                                 const pw = isRot90 ? rawH : rawW;
                                 const ph = isRot90 ? rawW : rawH;
-                                if (pin.type === 'gnd') {
-                                  const rClr = Math.max(pw, ph) / 2 + clr;
-                                  return (
-                                    <g key={`pgclr-${comp.uid}-${pin.id}`}>
-                                      <circle cx={pos.x} cy={pos.y} r={rClr} fill="#000000" />
-                                      <line x1={pos.x - rClr - 0.3} y1={pos.y} x2={pos.x + rClr + 0.3} y2={pos.y} stroke="#ffffff" strokeWidth={0.48} />
-                                      <line x1={pos.x} y1={pos.y - rClr - 0.3} x2={pos.x} y2={pos.y + rClr + 0.3} stroke="#ffffff" strokeWidth={0.48} />
-                                    </g>
-                                  );
-                                }
                                 if (pin.drillMm === 0 || pin.padShape === 'rect') {
                                   return (
                                     <rect
@@ -1629,7 +2169,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               });
                             })}
                             {routed.vias
-                              .filter((v) => v.netName !== 'GND')
+                              .filter((v) => !(tieGndToPlane && v.netName === 'GND'))
                               .map((via) => (
                                 <circle
                                   key={`pvclr-${via.id}`}
@@ -1678,6 +2218,37 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
                 {/* Copper Traces / Wiring Paths (B.Cu drawn underneath F.Cu, respecting visibleLayer filter in PCB mode) */}
                 <g>
+                  {isWiring &&
+                    routed.traces.every((t) => t.netType !== 'gnd') &&
+                    routed.connections
+                      .filter((c) => c.netType === 'gnd')
+                      .map((conn) => {
+                        const fromComp = routed.placed.find((c) => c.uid === conn.fromUid);
+                        const toComp = routed.placed.find((c) => c.uid === conn.toUid);
+                        const fromPin = fromComp
+                          ? resolveComponentDef(fromComp)?.pins.find((p) => p.id === conn.fromPinId)
+                          : undefined;
+                        const toPin = toComp
+                          ? resolveComponentDef(toComp)?.pins.find((p) => p.id === conn.toPinId)
+                          : undefined;
+                        if (!fromComp || !toComp || !fromPin || !toPin) return null;
+                        const p1 = getPinWorldPos(fromComp, fromPin);
+                        const p2 = getPinWorldPos(toComp, toPin);
+                        return (
+                          <path
+                            key={`wgnd-${conn.id}`}
+                            d={`M ${p1.x} ${p1.y} L ${p2.x} ${p1.y} L ${p2.x} ${p2.y}`}
+                            fill="none"
+                            stroke="#64748b"
+                            strokeWidth={0.55}
+                            strokeDasharray="1.6 0.9"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity={0.75}
+                            pointerEvents="none"
+                          />
+                        );
+                      })}
                   {[...routed.traces]
                     .sort((a, b) => (a.layer === b.layer ? 0 : a.layer === 'B.Cu' ? -1 : 1))
                     .map((tr) => {
@@ -1738,6 +2309,43 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                             pointerEvents="none"
                           />
 
+                          {/* Animated Current Flow Overlay when Power Simulation is Active */}
+                          {mode === 'pcb' && simActive && (
+                            <path
+                              d={d}
+                              fill="none"
+                              stroke={
+                                simScenario?.reversePolarityTest
+                                  ? '#fda4af'
+                                  : tr.netType === 'power_12v'
+                                  ? '#fb923c'
+                                  : tr.netType === 'power_5v'
+                                  ? '#fef08a'
+                                  : tr.netType === 'power_3v3'
+                                  ? '#fde047'
+                                  : tr.netType === 'gnd'
+                                  ? '#cbd5e1'
+                                  : '#a5f3fc'
+                              }
+                              strokeWidth={Math.max(0.28, tr.widthMm * 0.52)}
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              strokeDasharray={simScenario?.reversePolarityTest ? '0.9 1.6' : '1.8 3.2'}
+                              opacity={
+                                simScenario?.reversePolarityTest
+                                  ? 0.55
+                                  : tr.netType === 'gnd'
+                                  ? 0.45
+                                  : 0.92
+                              }
+                              className={
+                                simScenario?.reversePolarityTest
+                                  ? 'pointer-events-none'
+                                  : 'sim-flow-trace pointer-events-none'
+                              }
+                            />
+                          )}
+
                           {/* Wide Interactive Hit-Target for Select / Edit / Delete */}
                           {mode === 'pcb' && toolMode !== 'draw' && (
                             <path
@@ -1776,7 +2384,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
                 {/* Components: Silkscreen Outlines, Schematic Symbols, THT/SMD Pads, Drills, Pin Labels */}
                 {routed.placed.map((comp) => {
-                  const def = CATALOG_MAP[comp.defId];
+                  const def = resolveComponentDef(comp);
                   if (!def) return null;
                   const dims = getRotatedDims(def, comp.rotation);
                   const isSelected = selectedUid === comp.uid;
@@ -2171,6 +2779,216 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                           </g>
                         );
                       }
+                      case 'dip_connector': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={4.0}
+                              y={1.2}
+                              width={Math.max(3.5, w - 8.0)}
+                              height={Math.max(4, h - 2.4)}
+                              rx={0.4}
+                              fill="rgba(30, 41, 59, 0.55)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            <path
+                              d={`M ${cx - 1.1} 1.2 A 1.1 1.1 0 0 0 ${cx + 1.1} 1.2`}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            <circle cx={4.8} cy={2.6} r={0.34} fill="#22d3ee" />
+                          </g>
+                        );
+                      }
+                      case 'dil_header': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={1.2}
+                              y={1.2}
+                              width={Math.max(4, w - 2.4)}
+                              height={Math.max(4, h - 2.4)}
+                              rx={0.4}
+                              fill="rgba(15, 23, 42, 0.45)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            {/* Shroud polarizing notch on left */}
+                            <rect
+                              x={0.8}
+                              y={cy - 1.4}
+                              width={0.9}
+                              height={2.8}
+                              fill="rgba(34, 211, 238, 0.35)"
+                              stroke={strokeCol}
+                              strokeWidth="0.2"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'sil_header': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {def.pins.map((p) => (
+                              <rect
+                                key={`sil-${p.id}`}
+                                x={p.dx - 1.2}
+                                y={p.dy - 1.2}
+                                width={2.4}
+                                height={2.4}
+                                rx={0.25}
+                                fill="none"
+                                stroke={strokeCol}
+                                strokeWidth="0.22"
+                              />
+                            ))}
+                          </g>
+                        );
+                      }
+                      case 'usb_c': {
+                        const portW = Math.min(9.2, w * 0.62);
+                        const portH = 6.2;
+                        return (
+                          <g transform={localSymbolTransform}>
+                            {/* Metallic USB Type-C receptacle shell */}
+                            <rect
+                              x={cx - portW / 2}
+                              y={-0.9}
+                              width={portW}
+                              height={portH}
+                              rx={1.1}
+                              fill="rgba(148, 163, 184, 0.35)"
+                              stroke={strokeCol}
+                              strokeWidth="0.34"
+                            />
+                            <rect
+                              x={cx - portW / 2 + 1.1}
+                              y={0.6}
+                              width={portW - 2.2}
+                              height={1.4}
+                              rx={0.5}
+                              fill="rgba(15, 23, 42, 0.85)"
+                              stroke="#94a3b8"
+                              strokeWidth="0.2"
+                            />
+                            <text
+                              x={cx}
+                              y={portH + 1.4}
+                              textAnchor="middle"
+                              fontSize="1.4"
+                              fontFamily="JetBrains Mono, monospace"
+                              fontWeight="700"
+                              fill="#38bdf8"
+                            >
+                              USB-C
+                            </text>
+                          </g>
+                        );
+                      }
+                      case 'dc_12v': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={1.1}
+                              y={1.1}
+                              width={Math.max(4, w - 2.2)}
+                              height={Math.max(4, h - 2.2)}
+                              rx={0.5}
+                              fill="rgba(244, 63, 94, 0.14)"
+                              stroke="#fb7185"
+                              strokeWidth="0.28"
+                            />
+                            <text
+                              x={cx}
+                              y={Math.max(3.2, h - 1.6)}
+                              textAnchor="middle"
+                              fontSize="1.65"
+                              fontFamily="JetBrains Mono, monospace"
+                              fontWeight="700"
+                              fill="#fda4af"
+                            >
+                              12V DC
+                            </text>
+                          </g>
+                        );
+                      }
+                      case 'switch': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={1.2}
+                              y={1.1}
+                              width={w - 2.4}
+                              height={h - 2.2}
+                              rx={0.4}
+                              fill="rgba(30, 41, 59, 0.55)"
+                              stroke={strokeCol}
+                              strokeWidth="0.26"
+                            />
+                            <rect
+                              x={cx - 1.6}
+                              y={cy - 1.2}
+                              width={2.2}
+                              height={2.4}
+                              rx={0.25}
+                              fill="rgba(56, 189, 248, 0.4)"
+                              stroke="#38bdf8"
+                              strokeWidth="0.24"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'fuse': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={cx - 2.3}
+                              y={cy - 1.4}
+                              width={4.6}
+                              height={2.8}
+                              rx={0.7}
+                              fill="rgba(251, 191, 36, 0.25)"
+                              stroke="#fbbf24"
+                              strokeWidth="0.28"
+                            />
+                            <path
+                              d={`M ${cx - 1.6} ${cy} Q ${cx - 0.8} ${cy - 0.9} ${cx} ${cy} T ${cx + 1.6} ${cy}`}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.26"
+                            />
+                          </g>
+                        );
+                      }
+                      case 'crystal': {
+                        return (
+                          <g transform={localSymbolTransform}>
+                            <rect
+                              x={1.5}
+                              y={1.2}
+                              width={w - 3.0}
+                              height={h - 2.4}
+                              rx={1.8}
+                              fill="rgba(148, 163, 184, 0.28)"
+                              stroke={strokeCol}
+                              strokeWidth="0.28"
+                            />
+                            <rect
+                              x={cx - 0.65}
+                              y={cy - 1.1}
+                              width={1.3}
+                              height={2.2}
+                              fill="none"
+                              stroke={strokeCol}
+                              strokeWidth="0.24"
+                            />
+                            <line x1={cx - 1.3} y1={cy - 1.0} x2={cx - 1.3} y2={cy + 1.0} stroke={strokeCol} strokeWidth="0.26" />
+                            <line x1={cx + 1.3} y1={cy - 1.0} x2={cx + 1.3} y2={cy + 1.0} stroke={strokeCol} strokeWidth="0.26" />
+                          </g>
+                        );
+                      }
                       default:
                         return null;
                     }
@@ -2178,14 +2996,29 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
                   const isPowerModuleArt =
                     def.symbolType === 'power_module' || def.symbolType === 'charger_module';
+                  const simState = mode === 'pcb' && simActive ? simStates?.[comp.designator] : undefined;
+
+                    const compCustomTag = comp.customTag?.trim() ?? '';
 
                   return (
                     <g
                       key={comp.uid}
                       onPointerDown={(e) => handlePointerDownComponent(e, comp)}
+                      onDoubleClick={(e) => {
+                        if (mode === 'pcb' && (toolMode === 'select' || toolMode === 'text')) {
+                          e.stopPropagation();
+                          onSelectComponent(comp.uid);
+                          onSelectText?.(null);
+                          openCompTagEditor(comp);
+                        }
+                      }}
                       className={
                         mode === 'pcb' && toolMode === 'select'
-                          ? 'cursor-grab active:cursor-grabbing'
+                          ? comp.locked
+                            ? 'cursor-pointer'
+                            : 'cursor-grab active:cursor-grabbing'
+                          : mode === 'pcb' && toolMode === 'text'
+                          ? 'cursor-text'
                           : ''
                       }
                     >
@@ -2225,17 +3058,34 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               >
                                 {comp.designator}
                               </text>
-                              {(isWiring || isSelected || zoom >= 1.45) && (
+                              {compCustomTag ? (
                                 <text
                                   x={comp.xMm + dims.widthMm / 2}
-                                  y={comp.yMm + dims.heightMm + 1.9}
+                                  y={comp.yMm + dims.heightMm + 2.05}
                                   textAnchor="middle"
-                                  fontSize="1.45"
-                                  fontFamily="IBM Plex Sans, sans-serif"
-                                  fill="#cbd5e1"
+                                  fontSize="1.65"
+                                  fontWeight="700"
+                                  fontFamily="JetBrains Mono, monospace"
+                                  fill="#fde68a"
+                                  stroke="rgba(10, 14, 22, 0.88)"
+                                  strokeWidth="0.38"
+                                  paintOrder="stroke"
                                 >
-                                  {comp.label}
+                                  {compCustomTag}
                                 </text>
+                              ) : (
+                                (isWiring || isSelected || zoom >= 1.45) && (
+                                  <text
+                                    x={comp.xMm + dims.widthMm / 2}
+                                    y={comp.yMm + dims.heightMm + 1.9}
+                                    textAnchor="middle"
+                                    fontSize="1.45"
+                                    fontFamily="IBM Plex Sans, sans-serif"
+                                    fill="#cbd5e1"
+                                  >
+                                    {comp.label}
+                                  </text>
+                                )
                               )}
                             </>
                           ) : (
@@ -2252,7 +3102,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               )}
                               <text
                                 x={comp.xMm + dims.widthMm / 2}
-                                y={comp.yMm + dims.heightMm / 2 - 0.8}
+                                y={comp.yMm + dims.heightMm / 2 - (compCustomTag ? 1.5 : 0.8)}
                                 textAnchor="middle"
                                 fontSize={dims.widthMm <= 20 ? '2.0' : '2.5'}
                                 fontWeight="700"
@@ -2263,7 +3113,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               </text>
                               <text
                                 x={comp.xMm + dims.widthMm / 2}
-                                y={comp.yMm + dims.heightMm / 2 + 2.0}
+                                y={comp.yMm + dims.heightMm / 2 + (compCustomTag ? 1.0 : 2.0)}
                                 textAnchor="middle"
                                 fontSize={dims.widthMm <= 20 ? '1.45' : '1.8'}
                                 fontFamily="IBM Plex Sans, sans-serif"
@@ -2271,6 +3121,26 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               >
                                 {comp.label}
                               </text>
+                              {compCustomTag && (
+                                <text
+                                  x={comp.xMm + dims.widthMm / 2}
+                                  y={
+                                    dims.heightMm >= 14
+                                      ? comp.yMm + dims.heightMm / 2 + 3.45
+                                      : comp.yMm + dims.heightMm + 2.05
+                                  }
+                                  textAnchor="middle"
+                                  fontSize={dims.widthMm <= 20 ? '1.6' : '1.9'}
+                                  fontWeight="700"
+                                  fontFamily="JetBrains Mono, monospace"
+                                  fill="#fde68a"
+                                  stroke="rgba(10, 14, 22, 0.88)"
+                                  strokeWidth="0.38"
+                                  paintOrder="stroke"
+                                >
+                                  {compCustomTag}
+                                </text>
+                              )}
                             </>
                           )}
                         </g>
@@ -2294,8 +3164,10 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                         );
                         const isNetActive = conn && hoveredNet === conn.netName;
                         const padColor =
-                          pin.type === 'gnd'
+                          isGndPin(comp, pin)
                             ? '#94a3b8'
+                            : pin.type === 'power_12v'
+                            ? '#fb7185'
                             : pin.type === 'power_5v'
                             ? '#f87171'
                             : pin.type === 'power_3v3'
@@ -2352,9 +3224,192 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                           </g>
                         );
                       })}
+
+                      {/* Live Power-On Component Status & Telemetry Overlay */}
+                      {simState && (
+                        <g pointerEvents="none" className="no-print">
+                          <rect
+                            x={comp.xMm - 0.55}
+                            y={comp.yMm - 0.55}
+                            width={dims.widthMm + 1.1}
+                            height={dims.heightMm + 1.1}
+                            rx={1.1}
+                            fill={
+                              simState.visualState === 'fault'
+                                ? 'rgba(239, 68, 68, 0.22)'
+                                : simState.visualState === 'glow'
+                                ? 'rgba(52, 211, 153, 0.25)'
+                                : simState.visualState === 'energized'
+                                ? 'rgba(16, 185, 129, 0.14)'
+                                : simState.visualState === 'warning'
+                                ? 'rgba(245, 158, 11, 0.18)'
+                                : 'rgba(34, 211, 238, 0.08)'
+                            }
+                            stroke={
+                              simState.visualState === 'fault'
+                                ? '#ef4444'
+                                : simState.visualState === 'glow'
+                                ? '#34d399'
+                                : simState.visualState === 'energized'
+                                ? '#10b981'
+                                : simState.visualState === 'warning'
+                                ? '#f59e0b'
+                                : '#22d3ee'
+                            }
+                            strokeWidth={simState.visualState === 'fault' || simState.visualState === 'glow' ? 0.55 : 0.35}
+                            strokeDasharray={simState.visualState === 'fault' ? '1.1 0.6' : undefined}
+                          />
+                          {simState.visualState === 'glow' && (
+                            <circle
+                              cx={comp.xMm + dims.widthMm / 2}
+                              cy={comp.yMm + dims.heightMm / 2}
+                              r={Math.min(dims.widthMm, dims.heightMm) * 0.48}
+                              fill="rgba(52, 211, 153, 0.45)"
+                            />
+                          )}
+                          <rect
+                            x={comp.xMm + dims.widthMm / 2 - 7.8}
+                            y={comp.yMm + dims.heightMm + 0.5}
+                            width={15.6}
+                            height={2.5}
+                            rx={0.5}
+                            fill="rgba(9, 13, 20, 0.9)"
+                            stroke={
+                              simState.visualState === 'fault'
+                                ? '#ef4444'
+                                : simState.visualState === 'warning'
+                                ? '#f59e0b'
+                                : '#0ea5e9'
+                            }
+                            strokeWidth={0.18}
+                          />
+                          <text
+                            x={comp.xMm + dims.widthMm / 2}
+                            y={comp.yMm + dims.heightMm + 2.25}
+                            textAnchor="middle"
+                            fontSize="1.5"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, monospace"
+                            fill={
+                              simState.visualState === 'fault'
+                                ? '#fca5a5'
+                                : simState.visualState === 'warning'
+                                ? '#fcd34d'
+                                : simState.visualState === 'glow'
+                                ? '#6ee7b7'
+                                : '#67e8f9'
+                            }
+                          >
+                            {simState.visualState === 'fault'
+                              ? 'FAULT!'
+                              : `${simState.operatingV.toFixed(1)}V·${simState.currentMa}mA`}
+                          </text>
+                        </g>
+                      )}
+                      {/* Locked component visual padlock badge */}
+                      {mode === 'pcb' && comp.locked && (
+                        <g
+                          pointerEvents="none"
+                          className="no-print"
+                          transform={`translate(${comp.xMm + dims.widthMm - 1.7}, ${comp.yMm - 1.5})`}
+                        >
+                          <rect
+                            x={-1.55}
+                            y={-1.55}
+                            width={3.1}
+                            height={3.1}
+                            rx={0.65}
+                            fill="rgba(245, 158, 11, 0.95)"
+                            stroke="#090d14"
+                            strokeWidth={0.26}
+                          />
+                          <path
+                            d="M -0.58 -0.15 V -0.62 A 0.58 0.58 0 0 1 0.58 -0.62 V -0.15"
+                            fill="none"
+                            stroke="#090d14"
+                            strokeWidth={0.34}
+                            strokeLinecap="round"
+                          />
+                          <rect
+                            x={-0.82}
+                            y={-0.15}
+                            width={1.64}
+                            height={1.18}
+                            rx={0.22}
+                            fill="#090d14"
+                          />
+                        </g>
+                      )}
                     </g>
                   );
                 })}
+
+                {/* Freeform PCB Silkscreen Text Annotations */}
+                {(config.showSilkscreen || isWiring) &&
+                  boardTexts.map((bt) => {
+                    const isSelText = mode === 'pcb' && selectedTextId === bt.id;
+                    const textFill =
+                      bt.color === 'cyan'
+                        ? '#67e8f9'
+                        : bt.color === 'amber'
+                        ? '#fde68a'
+                        : '#f8fafc';
+                    const estWidth = Math.max(4, bt.text.length * bt.fontSizeMm * 0.62 + 1.6);
+                    const estHeight = bt.fontSizeMm * 1.45 + 1.0;
+
+                    return (
+                      <g
+                        key={bt.id}
+                        transform={`translate(${bt.xMm}, ${bt.yMm}) rotate(${bt.rotation})`}
+                        onPointerDown={(e) => handlePointerDownBoardText(e, bt)}
+                        onDoubleClick={(e) => {
+                          if (mode === 'pcb' && (toolMode === 'select' || toolMode === 'text')) {
+                            e.stopPropagation();
+                            onSelectText?.(bt.id);
+                            openBoardTextEditor(bt);
+                          }
+                        }}
+                        className={
+                          mode === 'pcb'
+                            ? toolMode === 'select'
+                              ? 'cursor-grab active:cursor-grabbing'
+                              : toolMode === 'text'
+                              ? 'cursor-text'
+                              : toolMode === 'delete'
+                              ? 'cursor-not-allowed'
+                              : ''
+                            : ''
+                        }
+                      >
+                        <rect
+                          x={-estWidth / 2}
+                          y={-estHeight / 2}
+                          width={estWidth}
+                          height={estHeight}
+                          rx={0.5}
+                          fill={isSelText ? 'rgba(6, 182, 212, 0.14)' : 'transparent'}
+                          stroke={isSelText ? '#22d3ee' : 'transparent'}
+                          strokeWidth={0.28}
+                          strokeDasharray={isSelText ? '0.9 0.5' : undefined}
+                        />
+                        <text
+                          x={0}
+                          y={0}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize={bt.fontSizeMm}
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                          fill={textFill}
+                          stroke="rgba(10, 14, 22, 0.85)"
+                          strokeWidth={Math.max(0.28, bt.fontSizeMm * 0.16)}
+                          paintOrder="stroke"
+                        >
+                          {bt.text}
+                        </text>
+                      </g>
+                    );
+                  })}
 
                 {/* Trace Edit Handles (Vertices & Midpoint + Bend Inserters) */}
                 {mode === 'pcb' &&
@@ -2642,7 +3697,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 )}
               </g>
             )}
-          </svg>
+            </svg>
+          </div>
         </div>
 
         {/* Empty PCB Quick-Start Bar */}
@@ -2677,8 +3733,78 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
           </div>
         )}
 
+        {/* Floating Inline PCB Text / Component Tag Input Overlay */}
+        {mode === 'pcb' && editingText && (
+          <div className="no-print absolute top-3 left-1/2 -translate-x-1/2 z-20 w-[min(92%,460px)] rounded-lg bg-slate-950/96 border border-emerald-500/50 shadow-2xl p-3 backdrop-blur-sm">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300 truncate">
+                <Type className="w-3.5 h-3.5 shrink-0" />
+                {editingText.title}
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingText(null)}
+                className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800"
+                title="Tutup (Esc)"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitInlineText();
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                ref={inlineTextInputRef}
+                type="text"
+                maxLength={editingText.kind === 'comp' ? 40 : 60}
+                value={editingText.value}
+                onChange={(e) =>
+                  setEditingText((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setEditingText(null);
+                  }
+                }}
+                placeholder={editingText.placeholder}
+                className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono-tabular rounded bg-slate-900 border border-slate-700 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+              />
+              {editingText.kind === 'comp' && editingText.value.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (editingText.uid) onUpdateComponentTag?.(editingText.uid, '');
+                    setEditingText(null);
+                  }}
+                  className="px-2 py-1.5 text-xs rounded bg-slate-800 hover:bg-rose-950/70 text-slate-300 hover:text-rose-200 border border-slate-700 transition-colors shrink-0"
+                  title="Kosongkan Tag"
+                >
+                  Hapus
+                </button>
+              )}
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors shrink-0"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Simpan
+              </button>
+            </form>
+            <p className="mt-1.5 text-[11px] text-slate-400">
+              Tekan Enter untuk menerapkan ke PCB · Esc untuk batal
+            </p>
+          </div>
+        )}
+
         {/* Draw Lines Hint / Fix Notice Banner */}
-        {mode === 'pcb' && (fixNotice || toolMode === 'draw' || toolMode === 'edit' || toolMode === 'delete') && (
+        {mode === 'pcb' &&
+          !editingText &&
+          (fixNotice || toolMode === 'draw' || toolMode === 'edit' || toolMode === 'text' || toolMode === 'delete') && (
           <div className="no-print absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2.5 px-3.5 py-1.5 rounded-md bg-slate-950/92 border border-slate-700/90 text-xs text-slate-200 shadow-lg pointer-events-none">
             {fixNotice ? (
               <span className="text-emerald-300 font-medium">{fixNotice}</span>
@@ -2692,9 +3818,13 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
               <span>
                 Mode Edit Jalur: Klik jalur PCB lalu seret titik biru/kuning, klik + di tengah segmen untuk tambah belokan.
               </span>
+            ) : toolMode === 'text' ? (
+              <span className="text-emerald-300">
+                Mode Teks / Tag: Klik komponen untuk memberi nilai/tag, atau klik area papan PCB untuk menambah teks silkscreen.
+              </span>
             ) : (
               <span className="text-rose-300">
-                Mode Hapus Jalur: Klik langsung pada jalur PCB yang ingin dihapus.
+                Mode Hapus: Klik langsung pada jalur PCB atau teks silkscreen yang ingin dihapus.
               </span>
             )}
           </div>
@@ -2750,6 +3880,72 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
             </span>
           </div>
         )}
+
+        {/* Floating Workspace Zoom & Navigation Dock */}
+        <div
+          className={`no-print absolute ${
+            isToner ? 'bottom-3 right-3' : 'bottom-12 right-3'
+          } flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950/92 border border-slate-700/90 shadow-xl backdrop-blur-xs`}
+        >
+          <button
+            type="button"
+            onClick={() => setIsPanMode((p) => !p)}
+            title="Mode Geser Kanvas (atau tahan Space / Klik Tengah)"
+            className={`inline-flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors ${
+              isPanMode || isSpacePressed
+                ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+            }`}
+          >
+            <Hand className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Geser</span>
+          </button>
+          <span className="w-px h-4 bg-slate-800 mx-0.5" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={handleZoomOut}
+            disabled={zoom <= 0.3}
+            title="Zoom Out (- / Scroll Bawah)"
+            className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/80 rounded disabled:opacity-35 transition-colors"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleResetView}
+            title="Reset Zoom ke 100% (Tombol 0)"
+            className="min-w-[46px] px-1.5 py-1 text-xs font-mono-tabular font-semibold text-slate-200 hover:text-cyan-300 hover:bg-slate-800/70 rounded transition-colors"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={handleZoomIn}
+            disabled={zoom >= 4.0}
+            title="Zoom In (+ / Scroll Atas)"
+            className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/80 rounded disabled:opacity-35 transition-colors"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <span className="w-px h-4 bg-slate-800 mx-0.5" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={handleFitToView}
+            title="Sesuaikan ukuran papan ke layar"
+            className="inline-flex items-center gap-1 px-2 py-1 text-xs text-slate-300 hover:text-cyan-300 hover:bg-slate-800/80 rounded transition-colors"
+          >
+            <Scan className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Fit</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleResetView}
+            title="Pusatkan kembali kanvas (Reset Posisi & Zoom)"
+            className="p-1.5 text-slate-300 hover:text-cyan-300 hover:bg-slate-800/80 rounded transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );

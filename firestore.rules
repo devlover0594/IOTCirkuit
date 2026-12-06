@@ -1,0 +1,197 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidBoardConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll([
+          'projectName',
+          'widthMm',
+          'heightMm',
+          'copperMode',
+          'visibleLayer',
+          'printLayerMode',
+          'traceWidthMm',
+          'solderMask',
+          'mirrorToner',
+          'showDrillGuides',
+          'showSilkscreen',
+          'mountingHoles',
+          'groundPlane',
+          'connectGndToPlane'
+        ])
+        && cfg.keys().hasOnly([
+          'projectName',
+          'widthMm',
+          'heightMm',
+          'copperMode',
+          'visibleLayer',
+          'printLayerMode',
+          'traceWidthMm',
+          'solderMask',
+          'mirrorToner',
+          'showDrillGuides',
+          'showSilkscreen',
+          'mountingHoles',
+          'groundPlane',
+          'connectGndToPlane'
+        ])
+        && cfg.projectName is string && cfg.projectName.size() >= 1 && cfg.projectName.size() <= 120
+        && (cfg.widthMm is int || cfg.widthMm is float) && cfg.widthMm >= 40 && cfg.widthMm <= 240
+        && (cfg.heightMm is int || cfg.heightMm is float) && cfg.heightMm >= 40 && cfg.heightMm <= 240
+        && cfg.copperMode is string && cfg.copperMode.size() <= 20 && cfg.copperMode in ['1-layer', '2-layer']
+        && cfg.visibleLayer is string && cfg.visibleLayer.size() <= 20 && cfg.visibleLayer in ['all', 'F.Cu', 'B.Cu']
+        && cfg.printLayerMode is string && cfg.printLayerMode.size() <= 20 && cfg.printLayerMode in ['bottom', 'top', 'both']
+        && (cfg.traceWidthMm is int || cfg.traceWidthMm is float) && cfg.traceWidthMm >= 0.1 && cfg.traceWidthMm <= 5.0
+        && cfg.solderMask is string && cfg.solderMask.size() <= 20 && cfg.solderMask in ['green', 'black', 'blue', 'red']
+        && cfg.mirrorToner is bool
+        && cfg.showDrillGuides is bool
+        && cfg.showSilkscreen is bool
+        && cfg.mountingHoles is bool
+        && cfg.groundPlane is bool
+        && cfg.connectGndToPlane is bool;
+    }
+
+    function isValidSimScenario(s) {
+      return s is map
+        && s.keys().hasOnly([
+          'supplyVoltageV',
+          'loadActive',
+          'buttonPressed',
+          'reversePolarityTest',
+          'ambientTempC'
+        ])
+        && (!('supplyVoltageV' in s) || ((s.supplyVoltageV is int || s.supplyVoltageV is float) && s.supplyVoltageV >= 0 && s.supplyVoltageV <= 60))
+        && (!('loadActive' in s) || s.loadActive is bool)
+        && (!('buttonPressed' in s) || s.buttonPressed is bool)
+        && (!('reversePolarityTest' in s) || s.reversePolarityTest is bool)
+        && (!('ambientTempC' in s) || ((s.ambientTempC is int || s.ambientTempC is float) && s.ambientTempC >= -50 && s.ambientTempC <= 150));
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'name',
+          'config',
+          'placed',
+          'editedTraces',
+          'deletedTraceIds',
+          'customTraces',
+          'customVias',
+          'sketchCode',
+          'componentCount',
+          'traceCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'config',
+          'placed',
+          'editedTraces',
+          'deletedTraceIds',
+          'customTraces',
+          'customVias',
+          'boardTexts',
+          'sketchCode',
+          'simScenario',
+          'componentCount',
+          'traceCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidBoardConfig(data.config)
+        && data.placed is list && data.placed.size() <= 120 && (data.placed.size() == 0 || data.placed[0] is map)
+        && data.editedTraces is map && data.editedTraces.size() <= 300
+        && data.deletedTraceIds is list && data.deletedTraceIds.size() <= 300 && (data.deletedTraceIds.size() == 0 || (data.deletedTraceIds[0] is string && data.deletedTraceIds[0].size() <= 128))
+        && data.customTraces is list && data.customTraces.size() <= 300 && (data.customTraces.size() == 0 || data.customTraces[0] is map)
+        && data.customVias is list && data.customVias.size() <= 200 && (data.customVias.size() == 0 || data.customVias[0] is map)
+        && (!('boardTexts' in data) || (data.boardTexts is list && data.boardTexts.size() <= 100 && (data.boardTexts.size() == 0 || data.boardTexts[0] is map)))
+        && data.sketchCode is string && data.sketchCode.size() <= 40000
+        && (!('simScenario' in data) || isValidSimScenario(data.simScenario))
+        && data.componentCount is int && data.componentCount >= 0 && data.componentCount <= 200
+        && data.traceCount is int && data.traceCount >= 0 && data.traceCount <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /projects/{projectId} {
+      allow get: if isSignedIn()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'config',
+          'placed',
+          'editedTraces',
+          'deletedTraceIds',
+          'customTraces',
+          'customVias',
+          'boardTexts',
+          'sketchCode',
+          'simScenario',
+          'componentCount',
+          'traceCount',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

@@ -1,4 +1,8 @@
-import { CATALOG_MAP } from '../data/catalog';
+import {
+  buildConfiguredComponentDef,
+  CATALOG_MAP,
+  resolveComponentDef,
+} from '../data/catalog';
 import {
   BoardConfig,
   BomItem,
@@ -18,7 +22,7 @@ function snap(val: number, grid = 1.27): number {
 }
 
 export function getPinWorldPos(comp: PlacedComponent, pin: PinDef): PointMm {
-  const def = CATALOG_MAP[comp.defId];
+  const def = resolveComponentDef(comp);
   if (!def) return { x: comp.xMm + pin.dx, y: comp.yMm + pin.dy };
   const w = def.widthMm;
   const h = def.heightMm;
@@ -32,6 +36,23 @@ export function getPinWorldPos(comp: PlacedComponent, pin: PinDef): PointMm {
     default:
       return { x: comp.xMm + pin.dx, y: comp.yMm + pin.dy };
   }
+}
+
+export function isGndPin(comp: PlacedComponent, pin: PinDef): boolean {
+  const override = comp.pinOverrides?.[pin.id]?.trim().toUpperCase();
+  if (override === 'NC') return false;
+  if (override === 'GND' || override === 'GROUND') {
+    return true;
+  }
+  if (override && (override === '+5V' || override === '5V' || override === 'VCC_5V' || override === '+3V3' || override === '3V3' || override === '+3.3V' || override === '3.3V' || override === 'VCC_3V3' || override === '+12V' || override === '12V' || override === 'VCC_12V')) {
+    return false;
+  }
+  if (pin.type === 'gnd') return true;
+  const lbl = pin.label.trim().toUpperCase();
+  if (lbl === 'GND' || /^GND\d*$/.test(lbl) || lbl.includes('GROUND') || lbl.includes('(GND)')) {
+    return true;
+  }
+  return false;
 }
 
 export function getRotatedDims(def: ComponentDef, rotation: 0 | 90 | 180 | 270) {
@@ -78,13 +99,19 @@ export function autoPlaceComponents(
   componentIds: string[],
   boardWidthMm: number,
   boardHeightMm: number,
-  pinOverridesList?: Array<Record<string, string> | undefined>
+  pinOverridesList?: Array<Record<string, string> | undefined>,
+  customPinCountsList?: Array<number | undefined>,
+  customTagsList?: Array<string | undefined>
 ): PlacedComponent[] {
   const counts: Record<string, number> = {};
   const placed: PlacedComponent[] = [];
 
   const defsWithIdx = componentIds
-    .map((id, idx) => ({ def: CATALOG_MAP[id], idx }))
+    .map((id, idx) => {
+      const base = CATALOG_MAP[id];
+      const def = base ? buildConfiguredComponentDef(base, customPinCountsList?.[idx]) : undefined;
+      return { def, idx };
+    })
     .filter((item): item is { def: ComponentDef; idx: number } => Boolean(item.def));
 
   const mcus = defsWithIdx.filter((d) => d.def.category === 'mcu');
@@ -182,6 +209,8 @@ export function autoPlaceComponents(
     const finalDims = getRotatedDims(def, bestRot);
     occupied.push({ x: bestX, y: bestY, w: finalDims.widthMm, h: finalDims.heightMm });
 
+    const customPinCount = customPinCountsList?.[origIdx];
+    const customTag = customTagsList?.[origIdx]?.trim();
     placed.push({
       uid: `${def.id}-${origIdx}-${Math.random().toString(36).slice(2, 6)}`,
       defId: def.id,
@@ -190,6 +219,8 @@ export function autoPlaceComponents(
       xMm: bestX,
       yMm: bestY,
       rotation: bestRot,
+      ...(customPinCount !== undefined ? { customPinCount } : {}),
+      ...(customTag ? { customTag } : {}),
       pinOverrides: pinOverridesList?.[origIdx],
     });
   };
@@ -209,7 +240,7 @@ export function autoPlaceComponents(
   });
 
   const mcuRightEdge = placed.reduce((maxX, p) => {
-    const d = CATALOG_MAP[p.defId];
+    const d = resolveComponentDef(p);
     const r = d ? getRotatedDims(d, p.rotation) : { widthMm: 0 };
     return Math.max(maxX, p.xMm + r.widthMm);
   }, margin);
@@ -291,10 +322,12 @@ export function buildBom(placed: PlacedComponent[]): BomItem[] {
   const groups = new Map<string, BomItem>();
 
   for (const comp of placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
 
-    const key = def.id;
+    const customTag = comp.customTag?.trim();
+    const baseKey = def.configurablePins ? `${def.id}-${def.pins.length}` : def.id;
+    const key = customTag ? `${baseKey}::tag:${customTag.toLowerCase()}` : baseKey;
     const existing = groups.get(key);
     if (existing) {
       existing.designators.push(comp.designator);
@@ -302,8 +335,8 @@ export function buildBom(placed: PlacedComponent[]): BomItem[] {
     } else {
       groups.set(key, {
         designators: [comp.designator],
-        name: def.name,
-        spec: def.voltage,
+        name: customTag ? `${def.name} [${customTag}]` : def.name,
+        spec: customTag ? `${customTag} · ${def.voltage}` : def.voltage,
         footprint: def.footprint,
         qty: 1,
         category: def.category.toUpperCase(),
@@ -403,7 +436,7 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
   const warnings: string[] = [];
   const connections: NetConnection[] = [];
 
-  const mcus = placed.filter((p) => CATALOG_MAP[p.defId]?.category === 'mcu');
+  const mcus = placed.filter((p) => resolveComponentDef(p)?.category === 'mcu');
   const mainMcu = mcus[0];
 
   if (!mainMcu) {
@@ -420,25 +453,41 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
     };
   }
 
-  const mcuDef = CATALOG_MAP[mainMcu.defId];
+  const mcuDef = resolveComponentDef(mainMcu) ?? CATALOG_MAP[mainMcu.defId];
 
   // Collect power & ground nodes across all placed components
   const gndNodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
+  const v12Nodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
   const v5Nodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
   const v33Nodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
   const sdaNodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
   const sclNodes: Array<{ comp: PlacedComponent; pin: PinDef; pos: PointMm }> = [];
 
+  const getOverrideRail = (comp: PlacedComponent, pin: PinDef) => {
+    const ov = comp.pinOverrides?.[pin.id]?.trim().toUpperCase();
+    if (!ov) return null;
+    if (ov === 'NC') return 'NC';
+    if (ov === 'GND' || ov === 'GROUND') return 'GND';
+    if (ov === '+5V' || ov === '5V' || ov === 'VCC_5V') return '+5V';
+    if (ov === '+3V3' || ov === '3V3' || ov === '+3.3V' || ov === '3.3V' || ov === 'VCC_3V3') return '+3V3';
+    if (ov === '+12V' || ov === '12V' || ov === 'VCC_12V') return '+12V';
+    return null;
+  };
+
   for (const comp of placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
+      const ovRail = getOverrideRail(comp, pin);
+      if (ovRail === 'NC') continue;
       const pos = getPinWorldPos(comp, pin);
-      if (pin.type === 'gnd') {
+      if (ovRail === 'GND' || (!ovRail && isGndPin(comp, pin))) {
         gndNodes.push({ comp, pin, pos });
-      } else if (pin.type === 'power_5v') {
+      } else if (ovRail === '+12V' || (!ovRail && pin.type === 'power_12v')) {
+        v12Nodes.push({ comp, pin, pos });
+      } else if (ovRail === '+5V' || (!ovRail && pin.type === 'power_5v')) {
         v5Nodes.push({ comp, pin, pos });
-      } else if (pin.type === 'power_3v3') {
+      } else if (ovRail === '+3V3' || (!ovRail && pin.type === 'power_3v3')) {
         v33Nodes.push({ comp, pin, pos });
       } else if (pin.type === 'i2c_sda') {
         sdaNodes.push({ comp, pin, pos });
@@ -450,6 +499,7 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
 
   // If MCU is 5V-only (Arduino Nano) and has 3V3 pin, 3V3 sensors can still connect to MCU 3V3
   connections.push(...buildMinimumSpanningTree(gndNodes, 'GND', 'gnd', 'gnd'));
+  connections.push(...buildMinimumSpanningTree(v12Nodes, '+12V', 'power_12v', 'v12'));
   connections.push(...buildMinimumSpanningTree(v5Nodes, '+5V', 'power_5v', 'v5'));
   connections.push(...buildMinimumSpanningTree(v33Nodes, '+3V3', 'power_3v3', 'v33'));
   connections.push(...buildMinimumSpanningTree(sdaNodes, 'I2C_SDA', 'i2c', 'sda'));
@@ -513,12 +563,16 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
   let sigIdx = 0;
   for (const comp of placed) {
     if (comp.uid === mainMcu.uid) continue;
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def || def.category === 'jumper') continue;
 
+    let skippedConfigurable = 0;
     for (const pin of def.pins) {
+      const ovRail = getOverrideRail(comp, pin);
       if (
-        pin.type === 'gnd' ||
+        ovRail !== null ||
+        isGndPin(comp, pin) ||
+        pin.type === 'power_12v' ||
         pin.type === 'power_5v' ||
         pin.type === 'power_3v3' ||
         pin.type === 'i2c_sda' ||
@@ -531,7 +585,11 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
       const override = comp.pinOverrides?.[pin.id];
       const mcuPin = pickMcuPin(pin.type, override);
       if (!mcuPin) {
-        warnings.push(`Pin GPIO pada ${mainMcu.designator} tidak cukup untuk ${comp.designator}.${pin.label}.`);
+        if (def.configurablePins) {
+          skippedConfigurable++;
+        } else {
+          warnings.push(`Pin GPIO pada ${mainMcu.designator} tidak cukup untuk ${comp.designator}.${pin.label}.`);
+        }
         continue;
       }
 
@@ -550,6 +608,11 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
         toPinLabel: pin.label,
       });
     }
+    if (skippedConfigurable > 0) {
+      warnings.push(
+        `${skippedConfigurable} pin pada ${comp.designator} belum terpetakan ke GPIO ${mainMcu.designator}; atur GND/+5V/NC di panel kanan jika tidak dipakai.`
+      );
+    }
   }
 
   // Route traces using hole-aware candidate paths + Grid A* fallback
@@ -558,20 +621,28 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
   const vias: ViaPoint[] = [];
   const placedMap = new Map(placed.map((p) => [p.uid, p]));
 
+  const tieGndToPlane = config.groundPlane && config.connectGndToPlane;
+
   connections.forEach((conn, idx) => {
+    if (tieGndToPlane && conn.netType === 'gnd') {
+      return;
+    }
     const fromComp = placedMap.get(conn.fromUid);
     const toComp = placedMap.get(conn.toUid);
     if (!fromComp || !toComp) return;
 
-    const fromPin = CATALOG_MAP[fromComp.defId]?.pins.find((p) => p.id === conn.fromPinId);
-    const toPin = CATALOG_MAP[toComp.defId]?.pins.find((p) => p.id === conn.toPinId);
+    const fromPin = resolveComponentDef(fromComp)?.pins.find((p) => p.id === conn.fromPinId);
+    const toPin = resolveComponentDef(toComp)?.pins.find((p) => p.id === conn.toPinId);
     if (!fromPin || !toPin) return;
 
     const p1 = getPinWorldPos(fromComp, fromPin);
     const p2 = getPinWorldPos(toComp, toPin);
 
     const isPower =
-      conn.netType === 'power_5v' || conn.netType === 'power_3v3' || conn.netType === 'gnd';
+      conn.netType === 'power_12v' ||
+      conn.netType === 'power_5v' ||
+      conn.netType === 'power_3v3' ||
+      conn.netType === 'gnd';
     const traceWidth = isPower ? Math.max(config.traceWidthMm, 0.8) : config.traceWidthMm;
     const cands = buildRouteCandidates(p1, p2, idx, config.widthMm, config.heightMm);
 
@@ -750,7 +821,7 @@ export function collectBoardHoles(
   const smdLayer: 'F.Cu' | 'B.Cu' = config?.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
 
   for (const comp of placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
       const pos = getPinWorldPos(comp, pin);
@@ -1765,3 +1836,418 @@ export function resolveTraceConflicts(
     addedJumpersCount,
   };
 }
+
+function rectIntersectsCircle(
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+  cx: number,
+  cy: number,
+  r: number
+): boolean {
+  const closestX = Math.max(rx, Math.min(cx, rx + rw));
+  const closestY = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return dx * dx + dy * dy < r * r;
+}
+
+function segmentIntersectsRect(
+  a: PointMm,
+  b: PointMm,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number
+): boolean {
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+  if (maxX < rx || minX > rx + rw || maxY < ry || minY > ry + rh) return false;
+  // Sample along segment for quick reliable hit test
+  const steps = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 1.5));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const px = a.x + (b.x - a.x) * t;
+    const py = a.y + (b.y - a.y) * t;
+    if (px >= rx && px <= rx + rw && py >= ry && py <= ry + rh) return true;
+  }
+  return false;
+}
+
+function getPreferredZoneCoord(
+  def: ComponentDef,
+  boardW: number,
+  boardH: number,
+  margin = 5.0
+): { x: number; y: number } {
+  switch (def.category) {
+    case 'mcu':
+      return {
+        x: Math.max(margin + 8, boardW * 0.25 - def.widthMm / 2),
+        y: Math.max(margin, (boardH - def.heightMm) / 2),
+      };
+    case 'connector':
+      return { x: margin, y: margin + 3 };
+    case 'power':
+      return { x: margin, y: Math.max(margin, boardH - def.heightMm - margin) };
+    case 'actuator':
+      return { x: Math.max(margin, boardW - def.widthMm - margin), y: margin };
+    case 'sensor':
+      return { x: Math.max(margin, boardW * 0.56), y: margin };
+    case 'tactile':
+      return { x: margin + 14, y: Math.max(margin, boardH - def.heightMm - margin) };
+    case 'passive':
+      return { x: Math.max(margin, boardW * 0.45), y: Math.max(margin, boardH - def.heightMm - 10) };
+    default:
+      return { x: Math.max(margin, boardW * 0.46), y: Math.max(margin, boardH * 0.45) };
+  }
+}
+
+export function placeNewComponentOnBoard(
+  existingPlaced: PlacedComponent[],
+  defId: string,
+  boardWidthMm: number,
+  boardHeightMm: number,
+  existingTraces: TraceSegment[] = []
+): {
+  component: PlacedComponent;
+  boardWidthMm: number;
+  boardHeightMm: number;
+} | null {
+  const def = CATALOG_MAP[defId];
+  if (!def) return null;
+
+  const prefix = getDesignatorPrefix(def);
+  const desigRegex = new RegExp(`^${prefix}(\\d+)$`);
+  let maxNum = 0;
+  for (const p of existingPlaced) {
+    const m = p.designator.match(desigRegex);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  const designator = `${prefix}${maxNum + 1}`;
+  const uid = `${def.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+  const occupied: Array<{ x: number; y: number; w: number; h: number }> = [];
+  for (const p of existingPlaced) {
+    const pDef = resolveComponentDef(p);
+    if (!pDef) continue;
+    const dims = getRotatedDims(pDef, p.rotation);
+    occupied.push({ x: p.xMm, y: p.yMm, w: dims.widthMm, h: dims.heightMm });
+  }
+
+  const overlaps = (x: number, y: number, w: number, h: number, gap: number) => {
+    for (const r of occupied) {
+      if (x < r.x + r.w + gap && x + w + gap > r.x && y < r.y + r.h + gap && y + h + gap > r.y) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const hitsCornerHole = (x: number, y: number, w: number, h: number, bW: number, bH: number) => {
+    const inset = 3.5;
+    const r = 3.0;
+    return (
+      rectIntersectsCircle(x, y, w, h, inset, inset, r) ||
+      rectIntersectsCircle(x, y, w, h, bW - inset, inset, r) ||
+      rectIntersectsCircle(x, y, w, h, inset, bH - inset, r) ||
+      rectIntersectsCircle(x, y, w, h, bW - inset, bH - inset, r)
+    );
+  };
+
+  const countTraceOverlap = (x: number, y: number, w: number, h: number) => {
+    if (existingTraces.length === 0) return 0;
+    let hits = 0;
+    for (const tr of existingTraces) {
+      for (let i = 0; i < tr.points.length - 1; i++) {
+        if (segmentIntersectsRect(tr.points[i], tr.points[i + 1], x - 0.6, y - 0.6, w + 1.2, h + 1.2)) {
+          hits++;
+          break;
+        }
+      }
+    }
+    return hits;
+  };
+
+  const findSpotOnBoard = (bW: number, bH: number): { x: number; y: number; rot: 0 | 90 } | null => {
+    const pref = getPreferredZoneCoord(def, bW, bH, 5.0);
+    const gaps = [3.5, 2.0, 0.8, 0.2];
+    for (const tryGap of gaps) {
+      const searchMargin = tryGap <= 0.8 ? 3.5 : 5.0;
+      let bestScore = Infinity;
+      let bestSpot: { x: number; y: number; rot: 0 | 90 } | null = null;
+
+      for (const rot of [0, 90] as const) {
+        const candW = rot === 90 ? def.heightMm : def.widthMm;
+        const candH = rot === 90 ? def.widthMm : def.heightMm;
+        if (candW + searchMargin * 2 > bW + 0.1 || candH + searchMargin * 2 > bH + 0.1) continue;
+
+        const clampedPrefX = Math.max(searchMargin, Math.min(bW - candW - searchMargin, pref.x));
+        const clampedPrefY = Math.max(searchMargin, Math.min(bH - candH - searchMargin, pref.y));
+
+        for (let sy = searchMargin; sy <= bH - candH - searchMargin + 0.01; sy += 1.27) {
+          for (let sx = searchMargin; sx <= bW - candW - searchMargin + 0.01; sx += 1.27) {
+            const rx = snap(sx, 1.27);
+            const ry = snap(sy, 1.27);
+            if (
+              rx < searchMargin - 0.1 ||
+              ry < searchMargin - 0.1 ||
+              rx + candW > bW - searchMargin + 0.1 ||
+              ry + candH > bH - searchMargin + 0.1
+            ) {
+              continue;
+            }
+            if (overlaps(rx, ry, candW, candH, tryGap)) continue;
+            if (hitsCornerHole(rx, ry, candW, candH, bW, bH)) continue;
+
+            const dist = Math.hypot(rx - clampedPrefX, ry - clampedPrefY);
+            const traceHits = countTraceOverlap(rx, ry, candW, candH);
+            const score = dist + traceHits * 25 + (rot === 90 ? 1.5 : 0);
+            if (score < bestScore) {
+              bestScore = score;
+              bestSpot = { x: Number(rx.toFixed(2)), y: Number(ry.toFixed(2)), rot };
+            }
+          }
+        }
+      }
+      if (bestSpot) return bestSpot;
+    }
+    return null;
+  };
+
+  let targetW = boardWidthMm;
+  let targetH = boardHeightMm;
+  let spot = findSpotOnBoard(targetW, targetH);
+
+  // If board is full, expand incrementally (preserving existing parts at their top-left coordinates)
+  let guard = 0;
+  while (!spot && guard < 12 && (targetW < 240 || targetH < 240)) {
+    guard++;
+    const stepW = Math.min(240, Math.max(targetW + 25, Math.ceil(def.widthMm + 16)));
+    const stepH = Math.min(240, Math.max(targetH + 20, Math.ceil(def.heightMm + 16)));
+    if (targetW <= targetH && targetW < 240) {
+      targetW = stepW;
+    } else if (targetH < 240) {
+      targetH = stepH;
+    } else {
+      targetW = stepW;
+    }
+    spot = findSpotOnBoard(targetW, targetH);
+  }
+
+  const finalSpot = spot ?? {
+    x: Number(snap(Math.max(4, Math.min(targetW - def.widthMm - 4, 8)), 1.27).toFixed(2)),
+    y: Number(snap(Math.max(4, Math.min(targetH - def.heightMm - 4, 8)), 1.27).toFixed(2)),
+    rot: 0 as const,
+  };
+
+  const component: PlacedComponent = {
+    uid,
+    defId: def.id,
+    designator,
+    label: def.shortName,
+    xMm: finalSpot.x,
+    yMm: finalSpot.y,
+    rotation: finalSpot.rot,
+  };
+
+  return {
+    component,
+    boardWidthMm: targetW,
+    boardHeightMm: targetH,
+  };
+}
+
+export function arrangeUnlockedComponents(
+  existingPlaced: PlacedComponent[],
+  boardWidthMm: number,
+  boardHeightMm: number
+): PlacedComponent[] {
+  const occupied: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const lockedMap = new Map<string, PlacedComponent>();
+
+  for (const comp of existingPlaced) {
+    if (comp.locked) {
+      lockedMap.set(comp.uid, comp);
+      const def = resolveComponentDef(comp);
+      if (def) {
+        const dims = getRotatedDims(def, comp.rotation);
+        occupied.push({ x: comp.xMm, y: comp.yMm, w: dims.widthMm, h: dims.heightMm });
+      }
+    }
+  }
+
+  const unlockedWithDef = existingPlaced
+    .filter((c) => !c.locked)
+    .map((comp) => ({ comp, def: resolveComponentDef(comp) }))
+    .filter((item): item is { comp: PlacedComponent; def: ComponentDef } => Boolean(item.def));
+
+  const categoryOrder: Record<ComponentDef['category'], number> = {
+    mcu: 0,
+    connector: 1,
+    power: 2,
+    actuator: 3,
+    sensor: 4,
+    tactile: 5,
+    passive: 6,
+    jumper: 7,
+  };
+
+  const sortedUnlocked = [...unlockedWithDef].sort((a, b) => {
+    const oa = categoryOrder[a.def.category] ?? 9;
+    const ob = categoryOrder[b.def.category] ?? 9;
+    if (oa !== ob) return oa - ob;
+    return b.def.widthMm * b.def.heightMm - a.def.widthMm * a.def.heightMm;
+  });
+
+  const overlaps = (x: number, y: number, w: number, h: number, gap: number) => {
+    for (const r of occupied) {
+      if (x < r.x + r.w + gap && x + w + gap > r.x && y < r.y + r.h + gap && y + h + gap > r.y) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const margin = 5.0;
+  const updatedUnlocked = new Map<string, PlacedComponent>();
+
+  for (const { comp, def } of sortedUnlocked) {
+    const pref = getPreferredZoneCoord(def, boardWidthMm, boardHeightMm, margin);
+    let bestX = snap(Math.max(margin, Math.min(boardWidthMm - def.widthMm - margin, pref.x)), 1.27);
+    let bestY = snap(Math.max(margin, Math.min(boardHeightMm - def.heightMm - margin, pref.y)), 1.27);
+    let bestRot: 0 | 90 = 0;
+
+    if (
+      overlaps(bestX, bestY, def.widthMm, def.heightMm, 3.5) ||
+      bestX < margin ||
+      bestX + def.widthMm > boardWidthMm - margin ||
+      bestY < margin ||
+      bestY + def.heightMm > boardHeightMm - margin
+    ) {
+      let found = false;
+      for (const rot of [0, 90] as const) {
+        if (found) break;
+        const candW = rot === 90 ? def.heightMm : def.widthMm;
+        const candH = rot === 90 ? def.widthMm : def.heightMm;
+        const gaps = rot === 0 ? [3.5, 2.0, 0.8, 0] : [2.0, 0.8, 0];
+        for (const tryGap of gaps) {
+          const searchMargin = tryGap === 0 ? 3.5 : margin;
+          let minScore = Infinity;
+          for (let sy = searchMargin; sy <= boardHeightMm - candH - searchMargin + 0.01; sy += 1.27) {
+            for (let sx = searchMargin; sx <= boardWidthMm - candW - searchMargin + 0.01; sx += 1.27) {
+              const rx = snap(sx, 1.27);
+              const ry = snap(sy, 1.27);
+              if (
+                rx < searchMargin - 0.1 ||
+                ry < searchMargin - 0.1 ||
+                rx + candW > boardWidthMm - searchMargin + 0.1 ||
+                ry + candH > boardHeightMm - searchMargin + 0.1
+              ) {
+                continue;
+              }
+              if (!overlaps(rx, ry, candW, candH, tryGap)) {
+                const dist = Math.hypot(rx - pref.x, ry - pref.y);
+                if (dist < minScore) {
+                  minScore = dist;
+                  bestX = rx;
+                  bestY = ry;
+                  bestRot = rot;
+                  found = true;
+                }
+              }
+            }
+          }
+          if (found) break;
+        }
+      }
+    }
+
+    const finalDims = getRotatedDims(def, bestRot);
+    occupied.push({ x: bestX, y: bestY, w: finalDims.widthMm, h: finalDims.heightMm });
+    updatedUnlocked.set(comp.uid, {
+      ...comp,
+      xMm: Number(bestX.toFixed(2)),
+      yMm: Number(bestY.toFixed(2)),
+      rotation: bestRot,
+    });
+  }
+
+  return existingPlaced.map((comp) => {
+    if (comp.locked) return lockedMap.get(comp.uid) ?? comp;
+    return updatedUnlocked.get(comp.uid) ?? comp;
+  });
+}
+
+export function reRouteTracesAroundObstacles(
+  targetTraces: TraceSegment[],
+  obstacleTraces: TraceSegment[],
+  placed: PlacedComponent[],
+  config: BoardConfig
+): TraceSegment[] {
+  if (targetTraces.length === 0) return [];
+  const holes = collectBoardHoles(placed, config);
+  const routedTargets: TraceSegment[] = [];
+
+  targetTraces.forEach((tr, idx) => {
+    if (tr.points.length < 2) {
+      routedTargets.push(tr);
+      return;
+    }
+    const p1 = tr.points[0];
+    const p2 = tr.points[tr.points.length - 1];
+    const others = [...obstacleTraces, ...routedTargets];
+    const cands = buildRouteCandidates(p1, p2, idx, config.widthMm, config.heightMm);
+
+    const tryLayer = (layer: 'F.Cu' | 'B.Cu') => {
+      let best = pickBestCandidate(cands, others, holes, layer, tr.netName, tr.widthMm, tr.id);
+      if (best.score > 0) {
+        const aStar = findAStarTracePath(
+          p1,
+          p2,
+          others,
+          holes,
+          layer,
+          tr.netName,
+          tr.widthMm,
+          config,
+          tr.id
+        );
+        if (aStar) {
+          const score = scoreTracePath(aStar, others, holes, layer, tr.netName, tr.widthMm, tr.id);
+          if (score.score < best.score) {
+            best = { pts: aStar, ...score };
+          }
+        }
+      }
+      return best;
+    };
+
+    if (config.copperMode === '1-layer') {
+      const best = tryLayer('B.Cu');
+      routedTargets.push({ ...tr, layer: 'B.Cu', points: best.pts });
+    } else {
+      const primary = tryLayer(tr.layer);
+      if (primary.score === 0) {
+        routedTargets.push({ ...tr, points: primary.pts });
+      } else {
+        const oppLayer: 'F.Cu' | 'B.Cu' = tr.layer === 'F.Cu' ? 'B.Cu' : 'F.Cu';
+        const secondary = tryLayer(oppLayer);
+        if (secondary.score < primary.score) {
+          routedTargets.push({ ...tr, layer: oppLayer, points: secondary.pts });
+        } else {
+          routedTargets.push({ ...tr, points: primary.pts });
+        }
+      }
+    }
+  });
+
+  return routedTargets;
+}
+

@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "PcbProject": {
+      "title": "PcbProject",
+      "description": "Saved TraceForge PCB project owned by an authenticated user for cross-device cloud resume.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document ID matching ^[a-zA-Z0-9_-]+$",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the project owner",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable project name",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "config": {
+          "type": "object",
+          "description": "PCB board configuration map (dimensions, copperMode, groundPlane, connectGndToPlane, etc.)"
+        },
+        "placed": {
+          "type": "array",
+          "description": "List of placed PCB components with coordinates, rotation, and pin overrides"
+        },
+        "editedTraces": {
+          "type": "object",
+          "description": "Map of customized auto-routed trace segments keyed by trace ID"
+        },
+        "deletedTraceIds": {
+          "type": "array",
+          "description": "List of deleted auto-routed trace IDs"
+        },
+        "customTraces": {
+          "type": "array",
+          "description": "List of manually drawn PCB copper trace segments"
+        },
+        "customVias": {
+          "type": "array",
+          "description": "List of custom 2-layer via points"
+        },
+        "boardTexts": {
+          "type": "array",
+          "description": "Optional list of user silkscreen text annotations on the PCB"
+        },
+        "sketchCode": {
+          "type": "string",
+          "description": "Arduino / ESP32 C++ sketch source code associated with the PCB",
+          "maxLength": 40000
+        },
+        "simScenario": {
+          "type": "object",
+          "description": "Optional power-on simulation scenario settings"
+        },
+        "componentCount": {
+          "type": "integer",
+          "description": "Number of placed components on the board"
+        },
+        "traceCount": {
+          "type": "integer",
+          "description": "Total number of routed copper traces"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "config",
+        "placed",
+        "editedTraces",
+        "deletedTraceIds",
+        "customTraces",
+        "customVias",
+        "sketchCode",
+        "componentCount",
+        "traceCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/projects/{projectId}": {
+      "schema": {
+        "$ref": "#/entities/PcbProject"
+      },
+      "description": "Private user-owned cloud-saved PCB projects"
+    }
+  }
+}

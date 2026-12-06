@@ -69,3 +69,16 @@
     background: #ffffff !important;
   }
 }
+
+@keyframes traceFlow {
+  from {
+    stroke-dashoffset: 12;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.sim-flow-trace {
+  animation: traceFlow 0.75s linear infinite;
+}

@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
-import { CATALOG_MAP } from '../data/catalog';
+import { resolveComponentDef } from '../data/catalog';
 import { BoardConfig, BomItem, PlacedComponent, RoutedBoard } from '../types/pcb';
-import { getPinWorldPos, getRotatedDims } from './autoRouter';
+import { getPinWorldPos, getRotatedDims, isGndPin } from './autoRouter';
 
 function fmtGerberCoord(mm: number): string {
   // 4.6 metric format: 1 mm = 1,000,000 units
@@ -68,6 +68,7 @@ function buildCopperLayerGerber(
   };
 
   const smdLayer: 'F.Cu' | 'B.Cu' = config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
+  const tieGndToPlane = config.groundPlane && config.connectGndToPlane;
   const clr = 0.5;
 
   // Collect pads belonging to this copper layer (THT on both, SMD only on smdLayer)
@@ -81,7 +82,7 @@ function buildCopperLayerGerber(
   }> = [];
 
   for (const comp of routed.placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
       const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
@@ -91,9 +92,9 @@ function buildCopperLayerGerber(
       const code = isSmd || pin.padShape === 'rect'
         ? getRectAperture(w, h)
         : getCircleAperture(pin.padMm);
-      const isGnd = pin.type === 'gnd';
+      const isGnd = isGndPin(comp, pin);
       const rClr = Math.max(w, h) / 2 + clr;
-      const clrCode = isGnd
+      const clrCode = tieGndToPlane && isGnd
         ? getCircleAperture(rClr * 2)
         : isSmd || pin.padShape === 'rect'
         ? getRectAperture(w + clr * 2, h + clr * 2)
@@ -106,7 +107,7 @@ function buildCopperLayerGerber(
   const vias: Array<{ x: number; y: number; code: number; isGnd: boolean; clrCode: number }> = [];
   for (const via of routed.vias) {
     const gy = config.heightMm - via.yMm;
-    const isGnd = via.netName === 'GND';
+    const isGnd = via.netName === 'GND' && tieGndToPlane;
     vias.push({
       x: via.xMm,
       y: gy,
@@ -119,12 +120,12 @@ function buildCopperLayerGerber(
   const layerTraces = routed.traces.filter((t) => t.layer === layerName);
   for (const tr of layerTraces) {
     getCircleAperture(tr.widthMm);
-    if (config.groundPlane && tr.netType !== 'gnd') {
+    if (config.groundPlane && (!tieGndToPlane || tr.netType !== 'gnd')) {
       getCircleAperture(tr.widthMm + clr * 2);
     }
   }
 
-  const spokeCode = config.groundPlane ? getCircleAperture(0.48) : 0;
+  const spokeCode = tieGndToPlane ? getCircleAperture(0.48) : 0;
   const mhClrCode =
     config.groundPlane && config.mountingHoles ? getCircleAperture(5.8) : 0;
 
@@ -149,10 +150,33 @@ function buildCopperLayerGerber(
     lines.push(`X${fmtGerberCoord(x1)}Y${fmtGerberCoord(y1)}D01*`);
     lines.push('G37*');
 
-    // Clear isolation cutouts (%LPC*%) around non-GND traces, pads, vias, and M3 holes
+    // Step 1: When connectGndToPlane is active, carve GND thermal clearances and add 4-spoke bridges first
+    if (tieGndToPlane) {
+      lines.push('%LPC*%');
+      for (const pad of pads) {
+        if (!pad.isGnd) continue;
+        lines.push(`D${pad.clrCode}*`);
+        lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y)}D03*`);
+      }
+
+      lines.push('%LPD*%');
+      if (spokeCode) {
+        lines.push(`D${spokeCode}*`);
+        for (const pad of pads) {
+          if (!pad.isGnd) continue;
+          const arm = pad.rClr + 0.15;
+          lines.push(`X${fmtGerberCoord(pad.x - arm)}Y${fmtGerberCoord(pad.y)}D02*`);
+          lines.push(`X${fmtGerberCoord(pad.x + arm)}Y${fmtGerberCoord(pad.y)}D01*`);
+          lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y - arm)}D02*`);
+          lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y + arm)}D01*`);
+        }
+      }
+    }
+
+    // Step 2: Clear isolation cutouts (%LPC*%) around non-GND traces, non-tied pads, vias, and M3 holes
     lines.push('%LPC*%');
     for (const tr of layerTraces) {
-      if (tr.netType === 'gnd' || tr.points.length < 2) continue;
+      if ((tieGndToPlane && tr.netType === 'gnd') || tr.points.length < 2) continue;
       const clrCode = getCircleAperture(tr.widthMm + clr * 2);
       lines.push(`D${clrCode}*`);
       tr.points.forEach((pt, idx) => {
@@ -163,6 +187,7 @@ function buildCopperLayerGerber(
     }
 
     for (const pad of pads) {
+      if (tieGndToPlane && pad.isGnd) continue;
       lines.push(`D${pad.clrCode}*`);
       lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y)}D03*`);
     }
@@ -181,19 +206,7 @@ function buildCopperLayerGerber(
       }
     }
 
-    // Switch back to Dark polarity and draw Thermal Relief spokes on GND pads
     lines.push('%LPD*%');
-    if (spokeCode) {
-      lines.push(`D${spokeCode}*`);
-      for (const pad of pads) {
-        if (!pad.isGnd) continue;
-        const arm = pad.rClr + 0.3;
-        lines.push(`X${fmtGerberCoord(pad.x - arm)}Y${fmtGerberCoord(pad.y)}D02*`);
-        lines.push(`X${fmtGerberCoord(pad.x + arm)}Y${fmtGerberCoord(pad.y)}D01*`);
-        lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y - arm)}D02*`);
-        lines.push(`X${fmtGerberCoord(pad.x)}Y${fmtGerberCoord(pad.y + arm)}D01*`);
-      }
-    }
   }
 
   // Flash pads
@@ -258,7 +271,7 @@ function buildMaskLayerGerber(
   const smdMaskLayer: 'F.Mask' | 'B.Mask' = config.copperMode === '1-layer' ? 'B.Mask' : 'F.Mask';
   const openings: Array<{ x: number; y: number; code: number }> = [];
   for (const comp of routed.placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
       const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
@@ -295,7 +308,7 @@ function buildSilkscreenGerber(routed: RoutedBoard, config: BoardConfig): string
   ];
 
   for (const comp of routed.placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     const dims = getRotatedDims(def, comp.rotation);
     const x1 = comp.xMm;
@@ -344,7 +357,7 @@ function buildExcellonDrill(routed: RoutedBoard, config: BoardConfig): string {
   };
 
   for (const comp of routed.placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
       if (pin.drillMm <= 0) continue;
@@ -410,7 +423,13 @@ export async function exportGerberZip(routed: RoutedBoard, config: BoardConfig):
       `Project: ${config.projectName}`,
       `Dimensions: ${config.widthMm}mm x ${config.heightMm}mm`,
       `Layers: ${config.copperMode === '1-layer' ? '1-Layer (Bottom Copper)' : '2-Layer (Top + Bottom Copper)'}`,
-      `Ground Plane: ${config.groundPlane ? 'Enabled (Perimeter Copper Pour + Thermal Relief)' : 'Disabled'}`,
+      `Ground Plane: ${
+        config.groundPlane
+          ? config.connectGndToPlane
+            ? 'Enabled (All GND Ports/Pins/GPIOs Tied to Ground Plane)'
+            : 'Enabled (Isolated Copper Pour)'
+          : 'Disabled'
+      }`,
       `Thickness: 1.6mm FR4`,
       `Format: Gerber RS-274X (4.6 Metric) + Excellon Drill`,
       `Components Placed: ${routed.placed.length}`,
@@ -461,7 +480,8 @@ function buildSingleLayerTonerGroup(
   const layerTraces = routed.traces.filter((t) => t.layer === layer);
   const smdLayer: 'F.Cu' | 'B.Cu' = config.copperMode === '1-layer' ? 'B.Cu' : 'F.Cu';
 
-  // Perimeter Ground Plane (Plat Ground) with Isolation Clearance & Thermal Reliefs
+  // Perimeter Ground Plane (Plat Ground) with Isolation Clearance & Optional GND-to-Plane Tie
+  const tieGndToPlane = config.groundPlane && config.connectGndToPlane;
   if (config.groundPlane && config.widthMm > 4 && config.heightMm > 4) {
     const clr = 0.5;
     const maskId = `export-toner-gnd-${layer.replace('.', '')}-${Math.round(offsetX)}-${Math.round(offsetY)}`;
@@ -473,8 +493,27 @@ function buildSingleLayerTonerGroup(
       `<rect x="${(offsetX + 1.1).toFixed(3)}" y="${(offsetY + 1.1).toFixed(3)}" width="${pourW.toFixed(3)}" height="${pourH.toFixed(3)}" rx="0.9" fill="#ffffff" />`
     );
 
+    if (tieGndToPlane) {
+      for (const comp of routed.placed) {
+        const def = resolveComponentDef(comp);
+        if (!def) continue;
+        for (const pin of def.pins) {
+          const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
+          if (isSmd && layer !== smdLayer) continue;
+          if (!isGndPin(comp, pin)) continue;
+          const pos = getPinWorldPos(comp, pin);
+          const px = tx(pos.x);
+          const py = ty(pos.y);
+          const rClr = Math.max(w, h) / 2 + clr;
+          parts.push(`<circle cx="${px.toFixed(3)}" cy="${py.toFixed(3)}" r="${rClr.toFixed(3)}" fill="#000000" />`);
+          parts.push(`<line x1="${(px - rClr - 0.15).toFixed(3)}" y1="${py.toFixed(3)}" x2="${(px + rClr + 0.15).toFixed(3)}" y2="${py.toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
+          parts.push(`<line x1="${px.toFixed(3)}" y1="${(py - rClr - 0.15).toFixed(3)}" x2="${px.toFixed(3)}" y2="${(py + rClr + 0.15).toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
+        }
+      }
+    }
+
     for (const tr of layerTraces) {
-      if (tr.netType === 'gnd' || tr.points.length < 2) continue;
+      if ((tieGndToPlane && tr.netType === 'gnd') || tr.points.length < 2) continue;
       const d = tr.points
         .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${tx(pt.x).toFixed(3)} ${ty(pt.y).toFixed(3)}`)
         .join(' ');
@@ -484,20 +523,16 @@ function buildSingleLayerTonerGroup(
     }
 
     for (const comp of routed.placed) {
-      const def = CATALOG_MAP[comp.defId];
+      const def = resolveComponentDef(comp);
       if (!def) continue;
       for (const pin of def.pins) {
         const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);
         if (isSmd && layer !== smdLayer) continue;
+        if (tieGndToPlane && isGndPin(comp, pin)) continue;
         const pos = getPinWorldPos(comp, pin);
         const px = tx(pos.x);
         const py = ty(pos.y);
-        if (pin.type === 'gnd') {
-          const rClr = Math.max(w, h) / 2 + clr;
-          parts.push(`<circle cx="${px.toFixed(3)}" cy="${py.toFixed(3)}" r="${rClr.toFixed(3)}" fill="#000000" />`);
-          parts.push(`<line x1="${(px - rClr - 0.3).toFixed(3)}" y1="${py.toFixed(3)}" x2="${(px + rClr + 0.3).toFixed(3)}" y2="${py.toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
-          parts.push(`<line x1="${px.toFixed(3)}" y1="${(py - rClr - 0.3).toFixed(3)}" x2="${px.toFixed(3)}" y2="${(py + rClr + 0.3).toFixed(3)}" stroke="#ffffff" stroke-width="0.48" />`);
-        } else if (isSmd || pin.padShape === 'rect') {
+        if (isSmd || pin.padShape === 'rect') {
           parts.push(
             `<rect x="${(px - w / 2 - clr).toFixed(3)}" y="${(py - h / 2 - clr).toFixed(3)}" width="${(w + clr * 2).toFixed(3)}" height="${(h + clr * 2).toFixed(3)}" rx="0.35" fill="#000000" />`
           );
@@ -510,7 +545,7 @@ function buildSingleLayerTonerGroup(
     }
 
     for (const via of routed.vias) {
-      if (via.netName === 'GND') continue;
+      if (tieGndToPlane && via.netName === 'GND') continue;
       parts.push(
         `<circle cx="${tx(via.xMm).toFixed(3)}" cy="${ty(via.yMm).toFixed(3)}" r="${(via.padMm / 2 + clr).toFixed(3)}" fill="#000000" />`
       );
@@ -543,7 +578,7 @@ function buildSingleLayerTonerGroup(
 
   // THT & SMD Component Pads (THT on both layers, SMD only on active SMD layer)
   for (const comp of routed.placed) {
-    const def = CATALOG_MAP[comp.defId];
+    const def = resolveComponentDef(comp);
     if (!def) continue;
     for (const pin of def.pins) {
       const { isSmd, w, h } = getPadDimensions(pin, comp.rotation);

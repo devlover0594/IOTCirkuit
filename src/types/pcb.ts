@@ -25,9 +25,18 @@ export type ComponentSymbolType =
   | 'regulator'
   | 'ic'
   | 'potentiometer'
-  | 'jumper';
+  | 'jumper'
+  | 'dip_connector'
+  | 'dil_header'
+  | 'sil_header'
+  | 'usb_c'
+  | 'dc_12v'
+  | 'switch'
+  | 'fuse'
+  | 'crystal';
 
 export type PinType =
+  | 'power_12v'
   | 'power_5v'
   | 'power_3v3'
   | 'gnd'
@@ -38,6 +47,15 @@ export type PinType =
   | 'onewire'
   | 'pwm'
   | 'load';
+
+export interface ConfigurablePinSpec {
+  kind: 'dip' | 'dil' | 'sil';
+  minPins: number;
+  maxPins: number;
+  step: number;
+  defaultPins: number;
+  rowSpacingMm?: number;
+}
 
 export interface PinDef {
   id: string;
@@ -74,8 +92,10 @@ export interface ComponentDef {
   /** Physical bounding box in mm */
   widthMm: number;
   heightMm: number;
-  voltage: '3.3V' | '5V' | '3.3V-5V' | '5V-12V';
+  voltage: '3.3V' | '5V' | '3.3V-5V' | '5V-12V' | '12V';
   pins: PinDef[];
+  /** Optional user-configurable pin count specification (DIP, DIL, SIL) */
+  configurablePins?: ConfigurablePinSpec;
   /** Passive support parts automatically needed when assembling */
   supportParts?: {
     designatorPrefix: string;
@@ -95,14 +115,30 @@ export interface PlacedComponent {
   xMm: number;
   yMm: number;
   rotation: 0 | 90 | 180 | 270;
+  /** Optional user-chosen pin count for configurable DIP/DIL/SIL connectors */
+  customPinCount?: number;
+  /** Optional user-entered value or silkscreen tag (e.g. 10kΩ, 470µF, LED Power) */
+  customTag?: string;
+  /** Lock component position & rotation so it cannot be dragged or auto-rearranged */
+  locked?: boolean;
   /** Custom pin assignment overrides: component pin id -> MCU GPIO number or net name */
   pinOverrides?: Record<string, string>;
+}
+
+export interface BoardTextAnnotation {
+  id: string;
+  text: string;
+  xMm: number;
+  yMm: number;
+  fontSizeMm: number;
+  rotation: 0 | 90 | 180 | 270;
+  color?: 'white' | 'cyan' | 'amber';
 }
 
 export interface NetConnection {
   id: string;
   netName: string;
-  netType: 'power_5v' | 'power_3v3' | 'gnd' | 'signal' | 'i2c' | 'adc';
+  netType: 'power_12v' | 'power_5v' | 'power_3v3' | 'gnd' | 'signal' | 'i2c' | 'adc';
   fromUid: string;
   fromPinId: string;
   fromDesignator: string;
@@ -146,12 +182,12 @@ export interface BomItem {
   note: string;
 }
 
-export type ViewMode = 'pcb' | 'toner' | 'wiring' | 'mermaid' | 'sketch' | 'bom';
+export type ViewMode = 'pcb' | 'toner' | 'wiring' | 'sim' | 'mermaid' | 'sketch' | 'bom';
 export type CopperMode = '1-layer' | '2-layer';
 export type SolderMaskColor = 'green' | 'black' | 'blue' | 'red';
 export type LayerViewFilter = 'all' | 'F.Cu' | 'B.Cu';
 export type PrintLayerMode = 'bottom' | 'top' | 'both';
-export type PcbToolMode = 'select' | 'draw' | 'edit' | 'delete';
+export type PcbToolMode = 'select' | 'draw' | 'edit' | 'text' | 'delete';
 
 export interface TraceConflict {
   id: string;
@@ -180,6 +216,7 @@ export interface BoardConfig {
   showSilkscreen: boolean;
   mountingHoles: boolean;
   groundPlane: boolean;
+  connectGndToPlane: boolean;
 }
 
 export interface RoutedBoard {
@@ -190,3 +227,118 @@ export interface RoutedBoard {
   bom: BomItem[];
   warnings: string[];
 }
+
+export interface BoardSnapshot {
+  placed: PlacedComponent[];
+  config: BoardConfig;
+  editedTraces: Record<string, TraceSegment>;
+  deletedTraceIds: string[];
+  customTraces: TraceSegment[];
+  customVias: ViaPoint[];
+  boardTexts?: BoardTextAnnotation[];
+}
+
+export interface AiPinReassignment {
+  compUid: string;
+  compDesignator: string;
+  pinId: string;
+  suggestedMcuPinId: string;
+  reason: string;
+}
+
+export interface AiComponentMove {
+  uid: string;
+  designator: string;
+  newXMm: number;
+  newYMm: number;
+  newRotation: number;
+  reason: string;
+}
+
+export interface AiValidationIssue {
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  component: string;
+  detail: string;
+  fixHint: string;
+}
+
+export interface AiRouteValidationResult {
+  overallStatus: 'PASS' | 'WARNING' | 'CRITICAL';
+  routingScore: number;
+  summary: string;
+  recommendedCopperMode: CopperMode;
+  recommendedTraceWidthMm: number;
+  pinReassignments: AiPinReassignment[];
+  componentMoves: AiComponentMove[];
+  validationIssues: AiValidationIssue[];
+  recommendedParts: Array<{ defId: string; reason: string }>;
+}
+
+export interface SimulationScenario {
+  supplyVoltageV: number;
+  loadActive: boolean;
+  buttonPressed: boolean;
+  reversePolarityTest: boolean;
+  ambientTempC: number;
+}
+
+export interface SimRailStatus {
+  name: string;
+  nominalV: number;
+  simulatedV: number;
+  loadMa: number;
+  status: 'STABIL' | 'DROP' | 'OVERVOLTAGE' | 'TERPUTUS';
+  note: string;
+}
+
+export interface SimComponentState {
+  designator: string;
+  status: string;
+  operatingV: number;
+  currentMa: number;
+  powerMw: number;
+  tempC: number;
+  behavior: string;
+  visualState: 'active' | 'glow' | 'energized' | 'warning' | 'fault' | 'off';
+}
+
+export interface AiSimulationResult {
+  verdict: 'AMAN' | 'PERINGATAN' | 'BAHAYA';
+  summary: string;
+  totalCurrentMa: number;
+  totalPowerWatts: number;
+  estimatedMaxTempC: number;
+  rails: SimRailStatus[];
+  componentStates: SimComponentState[];
+  powerSequence: Array<{ timeMs: number; event: string; detail: string }>;
+  protectionWarnings: Array<{
+    severity: 'critical' | 'warning' | 'info';
+    title: string;
+    component: string;
+    recommendation: string;
+  }>;
+}
+
+export type ProjectStorageSource = 'local' | 'cloud';
+
+export interface SavedPcbProject {
+  id: string;
+  name: string;
+  source: ProjectStorageSource;
+  ownerId?: string;
+  config: BoardConfig;
+  placed: PlacedComponent[];
+  editedTraces: Record<string, TraceSegment>;
+  deletedTraceIds: string[];
+  customTraces: TraceSegment[];
+  customVias: ViaPoint[];
+  boardTexts?: BoardTextAnnotation[];
+  sketchCode: string;
+  simScenario?: SimulationScenario;
+  componentCount: number;
+  traceCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+

@@ -1,6 +1,154 @@
-import { ComponentDef } from '../types/pcb';
+import {
+  ComponentDef,
+  ConfigurablePinSpec,
+  PinDef,
+  PlacedComponent,
+} from '../types/pcb';
 
 const P = 2.54; // Standard 0.1" THT pitch in mm
+
+export function clampConfigurablePinCount(
+  spec: ConfigurablePinSpec,
+  rawCount?: number
+): number {
+  const base =
+    typeof rawCount === 'number' && Number.isFinite(rawCount)
+      ? Math.round(rawCount)
+      : spec.defaultPins;
+  const clamped = Math.max(spec.minPins, Math.min(spec.maxPins, base));
+  const steps = Math.round((clamped - spec.minPins) / spec.step);
+  return Math.max(
+    spec.minPins,
+    Math.min(spec.maxPins, spec.minPins + steps * spec.step)
+  );
+}
+
+function buildConfigurablePins(
+  spec: ConfigurablePinSpec,
+  count: number
+): { widthMm: number; heightMm: number; pins: PinDef[]; footprint: string; shortName: string; name: string } {
+  if (spec.kind === 'dip') {
+    const perSide = Math.max(2, Math.floor(count / 2));
+    const rowSpacing = spec.rowSpacingMm ?? 7.62;
+    const leftX = 2.5;
+    const rightX = Number((leftX + rowSpacing).toFixed(2));
+    const widthMm = Number((leftX * 2 + rowSpacing).toFixed(2));
+    const heightMm = Number(Math.max(10, (perSide - 1) * P + 5.6).toFixed(2));
+    const startY = Number(((heightMm - (perSide - 1) * P) / 2).toFixed(2));
+    const pins: PinDef[] = [];
+
+    // Standard DIP counter-clockwise pinout: 1..N/2 down left side, N/2+1..N up right side
+    for (let i = 0; i < perSide; i++) {
+      const pinNum = i + 1;
+      pins.push({
+        id: `P${pinNum}`,
+        label: String(pinNum),
+        dx: leftX,
+        dy: Number((startY + i * P).toFixed(2)),
+        drillMm: 0.9,
+        padMm: 1.75,
+        padShape: pinNum === 1 ? 'rect' : 'circle',
+        type: 'gpio',
+      });
+    }
+    for (let i = 0; i < perSide; i++) {
+      const pinNum = perSide + 1 + i;
+      pins.push({
+        id: `P${pinNum}`,
+        label: String(pinNum),
+        dx: rightX,
+        dy: Number((startY + (perSide - 1 - i) * P).toFixed(2)),
+        drillMm: 0.9,
+        padMm: 1.75,
+        padShape: 'circle',
+        type: 'gpio',
+      });
+    }
+
+    return {
+      widthMm,
+      heightMm,
+      pins,
+      footprint: `DIP-${count}-${rowSpacing}`,
+      shortName: `DIP-${count}`,
+      name: `Konektor / Socket DIP-${count} Pin (${rowSpacing}mm)`,
+    };
+  }
+
+  if (spec.kind === 'dil') {
+    const rows = Math.max(2, Math.floor(count / 2));
+    const rowSpacing = spec.rowSpacingMm ?? P;
+    const leftX = 3.23;
+    const rightX = Number((leftX + rowSpacing).toFixed(2));
+    const widthMm = Number((leftX * 2 + rowSpacing).toFixed(2));
+    const heightMm = Number(Math.max(8, (rows - 1) * P + 5.6).toFixed(2));
+    const startY = Number(((heightMm - (rows - 1) * P) / 2).toFixed(2));
+    const pins: PinDef[] = [];
+
+    for (let r = 0; r < rows; r++) {
+      const oddNum = r * 2 + 1;
+      const evenNum = r * 2 + 2;
+      const y = Number((startY + r * P).toFixed(2));
+      pins.push({
+        id: `P${oddNum}`,
+        label: String(oddNum),
+        dx: leftX,
+        dy: y,
+        drillMm: 0.9,
+        padMm: 1.7,
+        padShape: oddNum === 1 ? 'rect' : 'circle',
+        type: 'gpio',
+      });
+      pins.push({
+        id: `P${evenNum}`,
+        label: String(evenNum),
+        dx: rightX,
+        dy: y,
+        drillMm: 0.9,
+        padMm: 1.7,
+        padShape: 'circle',
+        type: 'gpio',
+      });
+    }
+
+    return {
+      widthMm,
+      heightMm,
+      pins,
+      footprint: `DIL-2x${rows}-2.54`,
+      shortName: `DIL 2×${rows} (${count}P)`,
+      name: `Konektor Header DIL 2×${rows} (${count} Pin)`,
+    };
+  }
+
+  // SIL single-row header 1×N
+  const widthMm = 6.0;
+  const heightMm = Number(Math.max(6, (count - 1) * P + 4.8).toFixed(2));
+  const startY = Number(((heightMm - (count - 1) * P) / 2).toFixed(2));
+  const pins: PinDef[] = [];
+  for (let i = 0; i < count; i++) {
+    const pinNum = i + 1;
+    pins.push({
+      id: `P${pinNum}`,
+      label: String(pinNum),
+      dx: 3.0,
+      dy: Number((startY + i * P).toFixed(2)),
+      drillMm: 0.9,
+      padMm: 1.7,
+      padShape: pinNum === 1 ? 'rect' : 'circle',
+      type: 'gpio',
+    });
+  }
+
+  return {
+    widthMm,
+    heightMm,
+    pins,
+    footprint: `SIL-1x${count}-2.54`,
+    shortName: `SIL 1×${count}`,
+    name: `Konektor Header SIL 1×${count} (${count} Pin)`,
+  };
+}
 
 export const COMPONENT_CATALOG: ComponentDef[] = [
   // ================= MIKROKONTROLER (MCU) =================
@@ -282,7 +430,7 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
     heightMm: 17.0,
     voltage: '5V-12V',
     pins: [
-      { id: 'INP', label: 'IN+', dx: 2.21, dy: 2.15, drillMm: 1.0, padMm: 2.0, type: 'load' },
+      { id: 'INP', label: 'IN+', dx: 2.21, dy: 2.15, drillMm: 1.0, padMm: 2.0, type: 'power_12v' },
       { id: 'INN', label: 'IN-', dx: 2.21, dy: 14.85, drillMm: 1.0, padMm: 2.0, type: 'gnd' },
       { id: 'OUTP', label: '+5V', dx: 19.99, dy: 2.15, drillMm: 1.0, padMm: 2.0, type: 'power_5v' },
       { id: 'OUTN', label: 'OUT-', dx: 19.99, dy: 14.85, drillMm: 1.0, padMm: 2.0, type: 'gnd' },
@@ -322,7 +470,7 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
     heightMm: 21.0,
     voltage: '5V-12V',
     pins: [
-      { id: 'INP', label: 'IN+', dx: 2.5, dy: 4.15, drillMm: 1.2, padMm: 2.4, type: 'load' },
+      { id: 'INP', label: 'IN+', dx: 2.5, dy: 4.15, drillMm: 1.2, padMm: 2.4, type: 'power_12v' },
       { id: 'INN', label: 'IN-', dx: 2.5, dy: 16.85, drillMm: 1.2, padMm: 2.4, type: 'gnd' },
       { id: 'OUTP', label: '+5V', dx: 40.7, dy: 4.15, drillMm: 1.2, padMm: 2.4, type: 'power_5v' },
       { id: 'OUTN', label: 'OUT-', dx: 40.7, dy: 16.85, drillMm: 1.2, padMm: 2.4, type: 'gnd' },
@@ -360,10 +508,27 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
     heightMm: 11.0,
     voltage: '5V-12V',
     pins: [
-      { id: 'INP', label: 'IN+', dx: 1.8, dy: 1.9, drillMm: 0.9, padMm: 1.8, type: 'load' },
+      { id: 'INP', label: 'IN+', dx: 1.8, dy: 1.9, drillMm: 0.9, padMm: 1.8, type: 'power_12v' },
       { id: 'INN', label: 'IN-', dx: 1.8, dy: 9.1, drillMm: 0.9, padMm: 1.8, type: 'gnd' },
       { id: 'OUTP', label: '+5V', dx: 15.2, dy: 1.9, drillMm: 0.9, padMm: 1.8, type: 'power_5v' },
       { id: 'OUTN', label: 'OUT-', dx: 15.2, dy: 9.1, drillMm: 0.9, padMm: 1.8, type: 'gnd' },
+    ],
+  },
+  {
+    id: 'fuse-ptc-resettable',
+    name: 'Sekering Resettable Fuse PTC / Polyfuse (THT)',
+    shortName: 'PTC Polyfuse',
+    category: 'power',
+    mountType: 'THT',
+    symbolType: 'fuse',
+    description: 'Sekering otomatis resettable 500mA–2A pitch 5.08mm untuk proteksi hubung singkat rel suplai utama',
+    footprint: 'FUSE-PTC-P5.08',
+    widthMm: 10.0,
+    heightMm: 6.0,
+    voltage: '5V-12V',
+    pins: [
+      { id: 'IN', label: 'F_IN', dx: 2.46, dy: 3.0, drillMm: 0.9, padMm: 1.8, type: 'load' },
+      { id: 'OUT', label: '+5V', dx: 7.54, dy: 3.0, drillMm: 0.9, padMm: 1.8, type: 'power_5v' },
     ],
   },
 
@@ -793,6 +958,53 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
       { id: 'VCC', label: '3V3', dx: 11.11 + 7 * P, dy: 56.5, drillMm: 0.9, padMm: 1.7, type: 'power_3v3' },
     ],
   },
+  {
+    id: 'level-shifter-4ch',
+    name: 'Logic Level Converter 4-CH Bi-Directional (3.3V↔5V)',
+    shortName: 'Level Shifter 4CH',
+    category: 'sensor',
+    mountType: 'THT',
+    description: 'Konverter level logika dua arah 4 kanal I2C/UART antara MCU 3.3V dan modul 5V ukuran 16×15.2mm',
+    footprint: 'MOD-LVLSHIFT-16x15.2',
+    widthMm: 16.0,
+    heightMm: 15.24,
+    voltage: '3.3V-5V',
+    pins: [
+      { id: 'LV1', label: 'LV1', dx: 2.92, dy: 2.54, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'LV2', label: 'LV2', dx: 2.92, dy: 2.54 + P, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'LV', label: '3V3', dx: 2.92, dy: 2.54 + 2 * P, drillMm: 0.9, padMm: 1.7, type: 'power_3v3' },
+      { id: 'GND1', label: 'GND', dx: 2.92, dy: 2.54 + 3 * P, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
+      { id: 'LV3', label: 'LV3', dx: 2.92, dy: 2.54 + 4 * P, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'LV4', label: 'LV4', dx: 2.92, dy: 2.54 + 5 * P, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'HV1', label: 'HV1', dx: 13.08, dy: 2.54, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'HV2', label: 'HV2', dx: 13.08, dy: 2.54 + P, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'HV', label: '5V', dx: 13.08, dy: 2.54 + 2 * P, drillMm: 0.9, padMm: 1.7, type: 'power_5v' },
+      { id: 'GND2', label: 'GND', dx: 13.08, dy: 2.54 + 3 * P, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
+      { id: 'HV3', label: 'HV3', dx: 13.08, dy: 2.54 + 4 * P, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'HV4', label: 'HV4', dx: 13.08, dy: 2.54 + 5 * P, drillMm: 0.9, padMm: 1.7, type: 'load' },
+    ],
+  },
+  {
+    id: 'usb-uart-cp2102',
+    name: 'Modul USB-to-TTL UART CP2102 / CH340 (6-Pin)',
+    shortName: 'USB-UART CP2102',
+    category: 'sensor',
+    mountType: 'THT',
+    symbolType: 'usb_c',
+    description: 'Antarmuka pemrograman & serial debug USB ke UART TTL 6-pin (3V3, TXD, RXD, GND, 5V, DTR)',
+    footprint: 'MOD-CP2102-22x16',
+    widthMm: 22.0,
+    heightMm: 16.0,
+    voltage: '3.3V-5V',
+    pins: [
+      { id: 'DTR', label: 'DTR', dx: 4.65, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'RXD', label: 'RXD', dx: 4.65 + P, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'TXD', label: 'TXD', dx: 4.65 + 2 * P, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'VCC', label: '5V', dx: 4.65 + 3 * P, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'power_5v' },
+      { id: 'GND', label: 'GND', dx: 4.65 + 4 * P, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
+      { id: 'V33', label: '3V3', dx: 4.65 + 5 * P, dy: 13.5, drillMm: 0.9, padMm: 1.7, type: 'power_3v3' },
+    ],
+  },
 
   // ================= TOMBOL TACTILE & INDIKATOR =================
   {
@@ -817,6 +1029,24 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
         footprint: 'AXIAL-0.4',
         note: 'Bisa diaktifkan via pinMode(PIN, INPUT_PULLUP) di kode',
       },
+    ],
+  },
+  {
+    id: 'switch-slide-spdt',
+    name: 'Saklar Slide / Power Switch SPDT 3-Pin (THT)',
+    shortName: 'Slide Switch',
+    category: 'tactile',
+    mountType: 'THT',
+    symbolType: 'switch',
+    description: 'Saklar geser SPDT 3-pin pitch 2.54mm untuk pemilih mode atau saklar on/off jalur kontrol',
+    footprint: 'SW-SLIDE-SS12D00',
+    widthMm: 11.0,
+    heightMm: 7.0,
+    voltage: '3.3V-5V',
+    pins: [
+      { id: 'P1', label: 'NO', dx: 2.96, dy: 3.5, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'COM', label: 'COM', dx: 2.96 + P, dy: 3.5, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'P3', label: 'GND', dx: 2.96 + 2 * P, dy: 3.5, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
     ],
   },
   {
@@ -1139,7 +1369,7 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
     heightMm: 14,
     voltage: '5V-12V',
     pins: [
-      { id: 'VIN', label: 'VIN', dx: 4.46, dy: 5, drillMm: 1.0, padMm: 1.9, type: 'load' },
+      { id: 'VIN', label: 'VIN', dx: 4.46, dy: 5, drillMm: 1.0, padMm: 1.9, type: 'power_12v' },
       { id: 'GND', label: 'GND', dx: 4.46 + P, dy: 5, drillMm: 1.0, padMm: 1.9, type: 'gnd' },
       { id: 'VOUT', label: '+5V', dx: 4.46 + 2 * P, dy: 5, drillMm: 1.0, padMm: 1.9, type: 'power_5v' },
     ],
@@ -1161,6 +1391,86 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
       { id: 'K', label: 'GND', dx: 2.19, dy: 3.73 + P, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
       { id: 'E', label: 'E', dx: 9.81, dy: 3.73 + P, drillMm: 0.9, padMm: 1.7, type: 'gnd' },
       { id: 'C', label: 'OUT', dx: 9.81, dy: 3.73, drillMm: 0.9, padMm: 1.7, type: 'load' },
+    ],
+  },
+  {
+    id: 'crystal-hc49s',
+    name: 'Kristal Osilator 16MHz HC-49S (THT)',
+    shortName: 'Crystal 16MHz',
+    category: 'passive',
+    mountType: 'THT',
+    symbolType: 'crystal',
+    description: 'Resonator kristal 16MHz/8MHz paket HC-49S pitch 4.88mm untuk clock mikrokontroler ATmega/STM32',
+    footprint: 'XTAL-HC49S-4.88',
+    widthMm: 12.0,
+    heightMm: 6.5,
+    voltage: '3.3V-5V',
+    pins: [
+      { id: 'X1', label: 'XTAL1', dx: 3.56, dy: 3.25, drillMm: 0.8, padMm: 1.6, type: 'load' },
+      { id: 'X2', label: 'XTAL2', dx: 8.44, dy: 3.25, drillMm: 0.8, padMm: 1.6, type: 'load' },
+    ],
+    supportParts: [
+      {
+        designatorPrefix: 'C',
+        name: 'Kapasitor Load Kristal (2 pcs)',
+        spec: '22pF Keramik 50V',
+        footprint: 'RAD-2.5mm',
+        note: 'Hubungkan dari masing-masing kaki kristal ke GND',
+      },
+    ],
+  },
+  {
+    id: 'ic-ne555-dip8',
+    name: 'IC Timer / Osilator NE555 (DIP-8 THT)',
+    shortName: 'IC NE555 DIP8',
+    category: 'passive',
+    mountType: 'THT',
+    symbolType: 'ic',
+    description: 'IC timer & pembangkit pulsa PWM klasik DIP-8 7.62mm (GND, TRIG, OUT, RST, CTRL, THRS, DISCH, VCC 5V)',
+    footprint: 'DIP-8-7.62',
+    widthMm: 12.62,
+    heightMm: 13.22,
+    voltage: '5V-12V',
+    pins: [
+      { id: 'GND', label: 'GND', dx: 2.5, dy: 2.8, drillMm: 0.9, padMm: 1.75, padShape: 'rect', type: 'gnd' },
+      { id: 'TRIG', label: 'TRIG', dx: 2.5, dy: 2.8 + P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'OUT', label: 'OUT', dx: 2.5, dy: 2.8 + 2 * P, drillMm: 0.9, padMm: 1.75, type: 'gpio' },
+      { id: 'RST', label: 'RST', dx: 2.5, dy: 2.8 + 3 * P, drillMm: 0.9, padMm: 1.75, type: 'power_5v' },
+      { id: 'CTRL', label: 'CTRL', dx: 10.12, dy: 2.8 + 3 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'THRS', label: 'THRS', dx: 10.12, dy: 2.8 + 2 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'DIS', label: 'DIS', dx: 10.12, dy: 2.8 + P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'VCC', label: '5V', dx: 10.12, dy: 2.8, drillMm: 0.9, padMm: 1.75, type: 'power_5v' },
+    ],
+  },
+  {
+    id: 'ic-74hc595-dip16',
+    name: 'IC Shift Register 74HC595 8-Bit (DIP-16 THT)',
+    shortName: 'IC 74HC595',
+    category: 'passive',
+    mountType: 'THT',
+    symbolType: 'ic',
+    description: 'IC ekspansi 8 output digital via 3 pin SPI/GPIO (DS, SHCP, STCP) kemasan DIP-16 7.62mm',
+    footprint: 'DIP-16-7.62',
+    widthMm: 12.62,
+    heightMm: 23.38,
+    voltage: '3.3V-5V',
+    pins: [
+      { id: 'QB', label: 'Q1', dx: 2.5, dy: 2.8, drillMm: 0.9, padMm: 1.75, padShape: 'rect', type: 'load' },
+      { id: 'QC', label: 'Q2', dx: 2.5, dy: 2.8 + P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'QD', label: 'Q3', dx: 2.5, dy: 2.8 + 2 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'QE', label: 'Q4', dx: 2.5, dy: 2.8 + 3 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'QF', label: 'Q5', dx: 2.5, dy: 2.8 + 4 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'QG', label: 'Q6', dx: 2.5, dy: 2.8 + 5 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'QH', label: 'Q7', dx: 2.5, dy: 2.8 + 6 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'GND', label: 'GND', dx: 2.5, dy: 2.8 + 7 * P, drillMm: 0.9, padMm: 1.75, type: 'gnd' },
+      { id: 'QHS', label: 'Q7S', dx: 10.12, dy: 2.8 + 7 * P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'MR', label: 'MR', dx: 10.12, dy: 2.8 + 6 * P, drillMm: 0.9, padMm: 1.75, type: 'power_5v' },
+      { id: 'SHCP', label: 'CLK', dx: 10.12, dy: 2.8 + 5 * P, drillMm: 0.9, padMm: 1.75, type: 'gpio' },
+      { id: 'STCP', label: 'LAT', dx: 10.12, dy: 2.8 + 4 * P, drillMm: 0.9, padMm: 1.75, type: 'gpio' },
+      { id: 'OE', label: 'OE', dx: 10.12, dy: 2.8 + 3 * P, drillMm: 0.9, padMm: 1.75, type: 'gnd' },
+      { id: 'DS', label: 'DATA', dx: 10.12, dy: 2.8 + 2 * P, drillMm: 0.9, padMm: 1.75, type: 'gpio' },
+      { id: 'QA', label: 'Q0', dx: 10.12, dy: 2.8 + P, drillMm: 0.9, padMm: 1.75, type: 'load' },
+      { id: 'VCC', label: '5V', dx: 10.12, dy: 2.8, drillMm: 0.9, padMm: 1.75, type: 'power_5v' },
     ],
   },
 
@@ -1264,11 +1574,210 @@ export const COMPONENT_CATALOG: ComponentDef[] = [
       { id: 'GND', label: 'GND', dx: 6, dy: 11, drillMm: 1.3, padMm: 2.6, type: 'gnd' },
     ],
   },
+  {
+    id: 'term-12v-2p',
+    name: 'Terminal Blok Power 12V DC KF301 2-Pin',
+    shortName: 'Terminal 12V 2P',
+    category: 'connector',
+    mountType: 'THT',
+    symbolType: 'dc_12v',
+    description: 'Screw terminal pitch 5.08mm khusus suplai input 12V DC (+12V & GND) ke Buck Converter / LM7805',
+    footprint: 'KF301-2P-12V-5.08',
+    widthMm: 12,
+    heightMm: 10,
+    voltage: '12V',
+    pins: [
+      { id: 'V12', label: '+12V', dx: 3.46, dy: 5, drillMm: 1.2, padMm: 2.4, padShape: 'rect', type: 'power_12v' },
+      { id: 'GND', label: 'GND', dx: 8.54, dy: 5, drillMm: 1.2, padMm: 2.4, type: 'gnd' },
+    ],
+  },
+  {
+    id: 'barrel-dc-12v',
+    name: 'Jack Barrel Adaptor 12V DC (5.5×2.1mm)',
+    shortName: 'DC Jack 12V',
+    category: 'connector',
+    mountType: 'THT',
+    symbolType: 'dc_12v',
+    description: 'Soket DC barrel 5.5×2.1mm untuk adaptor 12V DC terhubung otomatis ke rel +12V Buck/Regulator',
+    footprint: 'DC-JACK-PJ002-12V',
+    widthMm: 12,
+    heightMm: 15,
+    voltage: '12V',
+    pins: [
+      { id: 'V12', label: '+12V', dx: 6, dy: 3, drillMm: 1.3, padMm: 2.6, padShape: 'rect', type: 'power_12v' },
+      { id: 'GND', label: 'GND', dx: 6, dy: 11, drillMm: 1.3, padMm: 2.6, type: 'gnd' },
+    ],
+  },
+  {
+    id: 'term-12v-4p',
+    name: 'Terminal Blok 12V + Beban 4-Pin (KF301 5.08mm)',
+    shortName: 'Terminal 12V 4P',
+    category: 'connector',
+    mountType: 'THT',
+    symbolType: 'dc_12v',
+    description: 'Screw terminal 4-pin pitch 5.08mm untuk input 12V DC, GND, serta 2 jalur output beban/motor/RS485',
+    footprint: 'KF301-4P-12V-5.08',
+    widthMm: 22,
+    heightMm: 10,
+    voltage: '12V',
+    pins: [
+      { id: 'V12', label: '+12V', dx: 3.38, dy: 5, drillMm: 1.2, padMm: 2.4, padShape: 'rect', type: 'power_12v' },
+      { id: 'GND', label: 'GND', dx: 3.38 + 5.08, dy: 5, drillMm: 1.2, padMm: 2.4, type: 'gnd' },
+      { id: 'OUT1', label: 'OUT1', dx: 3.38 + 2 * 5.08, dy: 5, drillMm: 1.2, padMm: 2.4, type: 'load' },
+      { id: 'OUT2', label: 'OUT2', dx: 3.38 + 3 * 5.08, dy: 5, drillMm: 1.2, padMm: 2.4, type: 'load' },
+    ],
+  },
+  {
+    id: 'usb-c-power-mod',
+    name: 'Modul Konektor USB Type-C Power 4-Pin (5V)',
+    shortName: 'USB-C Power Mod',
+    category: 'connector',
+    mountType: 'THT',
+    symbolType: 'usb_c',
+    description: 'Modul breakout konektor USB Type-C dengan resistor CC 5.1kΩ untuk suplai 5V stabil (VBUS, GND, CC1, GND)',
+    footprint: 'MOD-USBC-PWR-15x12',
+    widthMm: 15.0,
+    heightMm: 12.0,
+    voltage: '5V',
+    pins: [
+      { id: 'VBUS', label: '+5V', dx: 3.69, dy: 9.8, drillMm: 0.9, padMm: 1.8, padShape: 'rect', type: 'power_5v' },
+      { id: 'GND1', label: 'GND', dx: 6.23, dy: 9.8, drillMm: 0.9, padMm: 1.8, type: 'gnd' },
+      { id: 'CC1', label: 'CC1', dx: 8.77, dy: 9.8, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'GND2', label: 'GND', dx: 11.31, dy: 9.8, drillMm: 0.9, padMm: 1.8, type: 'gnd' },
+    ],
+  },
+  {
+    id: 'usb-c-data-mod',
+    name: 'Modul Konektor USB Type-C 6-Pin (Power + Data)',
+    shortName: 'USB-C 6-Pin Mod',
+    category: 'connector',
+    mountType: 'THT',
+    symbolType: 'usb_c',
+    description: 'Modul breakout USB Type-C 6-pin lengkap (VBUS 5V, GND, CC1, CC2, D+, D-) ukuran standar 18×13.5mm',
+    footprint: 'MOD-USBC-6P-18x13.5',
+    widthMm: 18.0,
+    heightMm: 13.5,
+    voltage: '5V',
+    pins: [
+      { id: 'VBUS', label: '+5V', dx: 2.65, dy: 11.2, drillMm: 0.9, padMm: 1.8, padShape: 'rect', type: 'power_5v' },
+      { id: 'GND', label: 'GND', dx: 2.65 + P, dy: 11.2, drillMm: 0.9, padMm: 1.8, type: 'gnd' },
+      { id: 'CC1', label: 'CC1', dx: 2.65 + 2 * P, dy: 11.2, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'CC2', label: 'CC2', dx: 2.65 + 3 * P, dy: 11.2, drillMm: 0.9, padMm: 1.7, type: 'load' },
+      { id: 'DP', label: 'D+', dx: 2.65 + 4 * P, dy: 11.2, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+      { id: 'DM', label: 'D-', dx: 2.65 + 5 * P, dy: 11.2, drillMm: 0.9, padMm: 1.7, type: 'gpio' },
+    ],
+  },
+  {
+    ...(() => {
+      const spec = {
+        kind: 'dip' as const,
+        minPins: 4,
+        maxPins: 40,
+        step: 2,
+        defaultPins: 8,
+        rowSpacingMm: 7.62,
+      };
+      const geo = buildConfigurablePins(spec, 8);
+      return {
+        id: 'dip-socket',
+        name: 'Konektor / Socket DIP (Jumlah Pin Atur 4–40 Pin)',
+        shortName: 'DIP-8',
+        category: 'connector' as const,
+        mountType: 'THT' as const,
+        symbolType: 'dip_connector' as const,
+        description:
+          'Konektor/socket IC 2 baris jarak 7.62mm dengan jumlah pin bisa diatur (4 s.d. 40 pin) & pemetaan pin bebas di Inspector',
+        configurablePins: spec,
+        footprint: geo.footprint,
+        widthMm: geo.widthMm,
+        heightMm: geo.heightMm,
+        pins: geo.pins,
+        voltage: '3.3V-5V' as const,
+      };
+    })(),
+  },
+  {
+    ...(() => {
+      const spec = {
+        kind: 'dil' as const,
+        minPins: 4,
+        maxPins: 40,
+        step: 2,
+        defaultPins: 10,
+        rowSpacingMm: 2.54,
+      };
+      const geo = buildConfigurablePins(spec, 10);
+      return {
+        id: 'dil-header',
+        name: 'Konektor Header DIL 2×N (Jumlah Pin Atur 4–40 Pin)',
+        shortName: 'DIL 2×5 (10P)',
+        category: 'connector' as const,
+        mountType: 'THT' as const,
+        symbolType: 'dil_header' as const,
+        description:
+          'Konektor pin header 2 baris (IDC/ISP 2.54mm) dengan jumlah pin dapat diatur (4 s.d. 40 pin) di panel kanan',
+        configurablePins: spec,
+        footprint: geo.footprint,
+        widthMm: geo.widthMm,
+        heightMm: geo.heightMm,
+        pins: geo.pins,
+        voltage: '3.3V-5V' as const,
+      };
+    })(),
+  },
+  {
+    ...(() => {
+      const spec = {
+        kind: 'sil' as const,
+        minPins: 2,
+        maxPins: 24,
+        step: 1,
+        defaultPins: 6,
+      };
+      const geo = buildConfigurablePins(spec, 6);
+      return {
+        id: 'sil-header',
+        name: 'Konektor Header SIL 1×N (Jumlah Pin Atur 2–24 Pin)',
+        shortName: 'SIL 1×6',
+        category: 'connector' as const,
+        mountType: 'THT' as const,
+        symbolType: 'sil_header' as const,
+        description:
+          'Konektor pin header 1 baris (Single In-Line 2.54mm) yang jumlah pinnya dapat diatur (2 s.d. 24 pin)',
+        configurablePins: spec,
+        footprint: geo.footprint,
+        widthMm: geo.widthMm,
+        heightMm: geo.heightMm,
+        pins: geo.pins,
+        voltage: '3.3V-5V' as const,
+      };
+    })(),
+  },
 ];
 
 export const CATALOG_MAP: Record<string, ComponentDef> = Object.fromEntries(
   COMPONENT_CATALOG.map((c) => [c.id, c])
 );
+
+export function buildConfiguredComponentDef(
+  base: ComponentDef,
+  customPinCount?: number
+): ComponentDef {
+  if (!base.configurablePins) return base;
+  const count = clampConfigurablePinCount(base.configurablePins, customPinCount);
+  if (count === base.pins.length) return base;
+  const generated = buildConfigurablePins(base.configurablePins, count);
+  return {
+    ...base,
+    ...generated,
+  };
+}
+
+export function resolveComponentDef(comp: PlacedComponent): ComponentDef | undefined {
+  const base = CATALOG_MAP[comp.defId];
+  if (!base) return undefined;
+  return buildConfiguredComponentDef(base, comp.customPinCount);
+}
 
 export interface ProjectPreset {
   id: string;
@@ -1327,6 +1836,14 @@ export const PROJECT_PRESETS: ProjectPreset[] = [
     componentIds: ['esp32-c3-supermini', 'charger-tp4056', 'buck-mp1584', 'sensor-ina219', 'oled-ssd1306', 'term-2p'],
     boardWidthMm: 116,
     boardHeightMm: 80,
+  },
+  {
+    id: 'industrial-12v-dip-usbc',
+    name: 'Kontrol 12V + Buck MP1584 + USB-C + Konektor DIP/DIL',
+    description: 'Suplai input 12V DC diturunkan Buck MP1584 ke 5V, konektor ekspansi DIP & DIL, Level Shifter 4-CH & Relay.',
+    componentIds: ['esp32-devkit', 'term-12v-2p', 'buck-mp1584', 'usb-c-power-mod', 'dip-socket', 'dil-header', 'relay-1ch'],
+    boardWidthMm: 118,
+    boardHeightMm: 82,
   },
 ];
 
