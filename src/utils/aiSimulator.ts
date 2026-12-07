@@ -135,12 +135,13 @@ export function runDeterministicPowerAudit(
   }
 
   const hasBuckOrBoost = hasStepDown || hasBoost;
-  if (hasBuckOrBoost && config.traceWidthMm < 0.8) {
+  const effectivePowerTraceW = config.powerTraceWidthMm ?? Math.max(config.traceWidthMm, 0.8);
+  if (hasBuckOrBoost && effectivePowerTraceW < 0.8) {
     findings.push({
       severity: 'info',
-      title: `Lebar Jalur ${config.traceWidthMm}mm Relatif Tipis untuk Arus Buck/Boost`,
+      title: `Lebar Jalur Daya ${effectivePowerTraceW}mm Relatif Tipis untuk Arus Buck/Boost`,
       component: 'Rel Daya',
-      detail: 'Disarankan lebar jalur 0.8mm–1.0mm untuk jalur arus utama modul daya.',
+      detail: 'Disarankan ketebalan jalur daya minimal 0.8mm–1.5mm untuk jalur arus utama modul daya.',
     });
   }
 
@@ -474,10 +475,11 @@ export function applyAiRoutingSuggestions(
     }
   }
 
-  const allowedWidths = [0.4, 0.6, 0.8, 1.0];
-  const nextWidth = allowedWidths.includes(aiResult.recommendedTraceWidthMm)
-    ? aiResult.recommendedTraceWidthMm
-    : config.traceWidthMm;
+  const recWidth = Number(aiResult.recommendedTraceWidthMm);
+  const nextWidth =
+    Number.isFinite(recWidth) && recWidth >= 0.15 && recWidth <= 5.0
+      ? Number(recWidth.toFixed(2))
+      : config.traceWidthMm;
 
   const nextConfig: BoardConfig = {
     ...config,

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Code2,
   Download,
   Eraser,
@@ -12,20 +13,21 @@ import {
   Hand,
   Loader2,
   Lock,
-  Maximize2,
+  Minus,
   MousePointer,
   PenTool,
+  Plus,
   Printer,
   RotateCcw,
   RotateCw,
   Scan,
+  SlidersHorizontal,
   Sparkles,
   Spline,
   Tag,
   Trash2,
   Type,
   Unlock,
-  Wand2,
   X,
   Zap,
   ZoomIn,
@@ -45,6 +47,7 @@ import {
   SimulationScenario,
   SolderMaskColor,
   TraceConflict,
+  TracePinAnchor,
   TraceSegment,
   ViewMode,
 } from '../types/pcb';
@@ -81,7 +84,8 @@ interface PcbCanvasProps {
     points: PointMm[],
     layer: 'F.Cu' | 'B.Cu',
     netName?: string,
-    netType?: NetConnection['netType']
+    netType?: NetConnection['netType'],
+    anchors?: { startAnchor?: TracePinAnchor; endAnchor?: TracePinAnchor }
   ) => void;
   onUpdateTrace: (traceId: string, patch: Partial<TraceSegment>) => void;
   onDeleteTrace: (traceId: string) => void;
@@ -195,6 +199,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const inlineTextInputRef = useRef<HTMLInputElement | null>(null);
+  const appearanceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [showAppearanceMenu, setShowAppearanceMenu] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanMode, setIsPanMode] = useState(false);
@@ -202,6 +208,20 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   const [cursorMm, setCursorMm] = useState<PointMm>({ x: 0, y: 0 });
   const [hoveredNet, setHoveredNet] = useState<string | null>(null);
   const [hoveredTraceId, setHoveredTraceId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showAppearanceMenu) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (
+        appearanceMenuRef.current &&
+        !appearanceMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowAppearanceMenu(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutsideClick);
+    return () => window.removeEventListener('mousedown', handleOutsideClick);
+  }, [showAppearanceMenu]);
 
   // Inline PCB text / component value-tag prompt overlay
   const [editingText, setEditingText] = useState<{
@@ -220,6 +240,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
   const [drawingNet, setDrawingNet] = useState<{
     netName?: string;
     netType?: NetConnection['netType'];
+    startAnchor?: TracePinAnchor;
   } | null>(null);
   const [snapPreview, setSnapPreview] = useState<{
     pt: PointMm;
@@ -296,6 +317,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
         label: string;
         netName: string;
         netType: NetConnection['netType'];
+        uid: string;
+        pinId: string;
       } | null = null;
 
       for (const comp of routed.placed) {
@@ -316,6 +339,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
               label: `${comp.designator}.${pin.label}`,
               netName: conn?.netName ?? `${comp.designator}_${pin.label.replace(/\s+/g, '')}`,
               netType: conn?.netType ?? pinTypeToNetType(pin.type),
+              uid: comp.uid,
+              pinId: pin.id,
             };
           }
         }
@@ -328,6 +353,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
           label: bestPin.label,
           netName: bestPin.netName,
           netType: bestPin.netType,
+          uid: bestPin.uid,
+          pinId: bestPin.pinId,
         };
       }
     }
@@ -341,18 +368,35 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       label: undefined,
       netName: undefined,
       netType: undefined,
+      uid: undefined,
+      pinId: undefined,
     };
   };
 
-  const finishDrawing = (pts: PointMm[], endNet?: { netName?: string; netType?: NetConnection['netType'] }) => {
+  const finishDrawing = (
+    pts: PointMm[],
+    endNet?: {
+      netName?: string;
+      netType?: NetConnection['netType'];
+      endAnchor?: TracePinAnchor;
+    }
+  ) => {
     if (pts.length >= 2) {
       const effectiveLayer: 'F.Cu' | 'B.Cu' =
         config.copperMode === '1-layer' ? 'B.Cu' : drawLayer;
+      const anchors =
+        drawingNet?.startAnchor || endNet?.endAnchor
+          ? {
+              ...(drawingNet?.startAnchor ? { startAnchor: drawingNet.startAnchor } : {}),
+              ...(endNet?.endAnchor ? { endAnchor: endNet.endAnchor } : {}),
+            }
+          : undefined;
       onAddCustomTrace(
         pts,
         effectiveLayer,
         drawingNet?.netName ?? endNet?.netName,
-        drawingNet?.netType ?? endNet?.netType
+        drawingNet?.netType ?? endNet?.netType,
+        anchors
       );
     }
     setDrawingPoints([]);
@@ -567,7 +611,14 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       if (drawingPoints.length === 0) {
         setDrawingPoints([snapRes.pt]);
         if (snapRes.isPin) {
-          setDrawingNet({ netName: snapRes.netName, netType: snapRes.netType });
+          setDrawingNet({
+            netName: snapRes.netName,
+            netType: snapRes.netType,
+            startAnchor:
+              snapRes.uid && snapRes.pinId
+                ? { uid: snapRes.uid, pinId: snapRes.pinId }
+                : undefined,
+          });
         } else {
           setDrawingNet(null);
         }
@@ -578,7 +629,19 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
       const distFromLast = Math.hypot(snapRes.pt.x - last.x, snapRes.pt.y - last.y);
 
       if (e.detail >= 2 && drawingPoints.length >= 2) {
-        finishDrawing(drawingPoints, snapRes.isPin ? { netName: snapRes.netName, netType: snapRes.netType } : undefined);
+        finishDrawing(
+          drawingPoints,
+          snapRes.isPin
+            ? {
+                netName: snapRes.netName,
+                netType: snapRes.netType,
+                endAnchor:
+                  snapRes.uid && snapRes.pinId && distFromLast < 0.5
+                    ? { uid: snapRes.uid, pinId: snapRes.pinId }
+                    : undefined,
+              }
+            : undefined
+        );
         return;
       }
 
@@ -586,7 +649,14 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
       const nextPts = [...drawingPoints, snapRes.pt];
       if (snapRes.isPin) {
-        finishDrawing(nextPts, { netName: snapRes.netName, netType: snapRes.netType });
+        finishDrawing(nextPts, {
+          netName: snapRes.netName,
+          netType: snapRes.netType,
+          endAnchor:
+            snapRes.uid && snapRes.pinId
+              ? { uid: snapRes.uid, pinId: snapRes.pinId }
+              : undefined,
+        });
       } else {
         setDrawingPoints(nextPts);
       }
@@ -828,13 +898,27 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
     ) {
       const tr = routed.traces.find((t) => t.id === dragState.traceId);
       if (!tr) return;
-      const isEndpoint =
-        dragState.vertexIdx === 0 || dragState.vertexIdx === tr.points.length - 1;
+      const isStart = dragState.vertexIdx === 0;
+      const isEnd = dragState.vertexIdx === tr.points.length - 1;
+      const isEndpoint = isStart || isEnd;
       const snapRes = findSnapTarget(mm, isEndpoint);
       const nextPts = tr.points.map((p, idx) =>
         idx === dragState.vertexIdx ? snapRes.pt : p
       );
-      onUpdateTrace(tr.id, { points: nextPts });
+      const patch: Partial<TraceSegment> = { points: nextPts };
+      if (isStart) {
+        patch.startAnchor =
+          snapRes.isPin && snapRes.uid && snapRes.pinId
+            ? { uid: snapRes.uid, pinId: snapRes.pinId }
+            : undefined;
+      }
+      if (isEnd) {
+        patch.endAnchor =
+          snapRes.isPin && snapRes.uid && snapRes.pinId
+            ? { uid: snapRes.uid, pinId: snapRes.pinId }
+            : undefined;
+      }
+      onUpdateTrace(tr.id, patch);
       return;
     }
 
@@ -921,25 +1005,21 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
 
   return (
     <div className="relative flex flex-col h-full w-full overflow-hidden bg-[#080B10]">
-      {/* Viewport Action Bar */}
-      <div className="no-print flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-800/80 bg-[#0D1119]">
-        <div className="flex items-center gap-3 text-xs text-slate-400">
-          <span className="font-mono-tabular text-slate-200 font-medium">
-            {config.widthMm} × {config.heightMm} mm
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {config.copperMode === '1-layer' ? '1-Layer DIY (B.Cu)' : '2-Layer Fab (F.Cu + B.Cu)'}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono-tabular">
-            {routed.placed.length} Komponen · {routed.traces.length} Jalur
-          </span>
-        </div>
+      {/* Viewport Primary Header Bar */}
+      <div className="no-print flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2 border-b border-slate-800/80 bg-[#0D1119]">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span className="font-mono-tabular text-slate-200 font-medium">
+              {config.widthMm}×{config.heightMm} mm
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-tabular">
+              {routed.placed.length} Part · {routed.traces.length} Jalur
+            </span>
+          </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
           {(mode === 'pcb' || mode === 'toner') && (
-            <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
+            <div className="flex items-center gap-0.5 bg-slate-900 border border-slate-800 rounded-md p-0.5">
               <button
                 onClick={() =>
                   onUpdateConfig({
@@ -948,13 +1028,13 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                     printLayerMode: 'bottom',
                   })
                 }
-                className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2 py-0.5 text-[11px] rounded transition-colors whitespace-nowrap shrink-0 ${
                   config.copperMode === '1-layer'
                     ? 'bg-cyan-500/20 text-cyan-300 font-medium'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Single Layer
+                1-Layer
               </button>
               <button
                 onClick={() =>
@@ -964,264 +1044,197 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                     printLayerMode: 'both',
                   })
                 }
-                className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2 py-0.5 text-[11px] rounded transition-colors whitespace-nowrap shrink-0 ${
                   config.copperMode === '2-layer'
                     ? 'bg-cyan-500/20 text-cyan-300 font-medium'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Dual Layer
+                2-Layer
               </button>
             </div>
           )}
+        </div>
 
+        <div className="flex items-center gap-2 flex-wrap">
           {mode === 'pcb' && (
             <>
-              {/* Trace Tool Selector */}
-              <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
-                <button
-                  onClick={() => onChangeToolMode('select')}
-                  title="Pilih & geser komponen atau jalur"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                    toolMode === 'select'
-                      ? 'bg-slate-800 text-white font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <MousePointer className="w-3.5 h-3.5" />
-                  Pilih
-                </button>
-                <button
-                  onClick={() => onChangeToolMode('draw')}
-                  title="Draw Lines: gambar jalur PCB secara manual"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                    toolMode === 'draw'
-                      ? 'bg-cyan-500/20 text-cyan-300 font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <PenTool className="w-3.5 h-3.5" />
-                  Draw Lines
-                </button>
-                <button
-                  onClick={() => onChangeToolMode('edit')}
-                  title="Edit Jalur: geser titik atau tambah belokan jalur"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                    toolMode === 'edit'
-                      ? 'bg-amber-500/20 text-amber-300 font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Spline className="w-3.5 h-3.5" />
-                  Edit Jalur
-                </button>
-                <button
-                  onClick={() => onChangeToolMode('text')}
-                  title="Input Teks & Tag Komponen (Shortcut: T) — klik komponen untuk tag nilai atau klik papan untuk teks silkscreen"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                    toolMode === 'text'
-                      ? 'bg-emerald-500/20 text-emerald-300 font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Type className="w-3.5 h-3.5" />
-                  Teks / Tag
-                </button>
-                <button
-                  onClick={() => onChangeToolMode('delete')}
-                  title="Hapus Jalur / Teks: klik jalur atau teks PCB untuk menghapus"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                    toolMode === 'delete'
-                      ? 'bg-rose-500/20 text-rose-300 font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Eraser className="w-3.5 h-3.5" />
-                  Hapus
-                </button>
-              </div>
-
-              {/* Draw Layer Picker (2-layer mode when Draw Lines active) */}
-              {toolMode === 'draw' && config.copperMode === '2-layer' && (
-                <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
-                  <button
-                    onClick={() => onChangeDrawLayer('F.Cu')}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                      drawLayer === 'F.Cu'
-                        ? 'bg-orange-500/20 text-orange-300 font-medium'
-                        : 'text-slate-400 hover:text-orange-300'
-                    }`}
-                  >
-                    Gambar: Top
-                  </button>
-                  <button
-                    onClick={() => onChangeDrawLayer('B.Cu')}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                      drawLayer === 'B.Cu'
-                        ? 'bg-sky-500/20 text-sky-300 font-medium'
-                        : 'text-slate-400 hover:text-sky-300'
-                    }`}
-                  >
-                    Gambar: Bottom
-                  </button>
-                </div>
-              )}
-
-              {/* Active Polyline Confirm / Cancel Buttons */}
-              {toolMode === 'draw' && drawingPoints.length > 0 && (
-                <div className="flex items-center gap-1">
-                  {drawingPoints.length >= 2 && (
-                    <button
-                      onClick={() => finishDrawing(drawingPoints)}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Selesai
-                    </button>
-                  )}
-                  <button
-                    onClick={cancelDrawing}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded bg-slate-800 border border-slate-700 text-slate-300 hover:text-white whitespace-nowrap shrink-0"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    Batal
-                  </button>
-                </div>
-              )}
-
-              {/* Conflict Indicator & Auto-Fix Button */}
-              <div className="flex items-center gap-2">
+              {/* DRC Status + Auto-Fix */}
+              <button
+                onClick={onFixConflicts}
+                disabled={routed.traces.length === 0}
+                title="Cek & perbaiki jalur PCB yang bersinggungan secara otomatis"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                  conflicts.length > 0
+                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 hover:bg-amber-500/30'
+                    : 'bg-slate-900 border-slate-800 text-emerald-400 hover:bg-slate-800'
+                }`}
+              >
                 {conflicts.length === 0 ? (
-                  <span className="inline-flex items-center gap-1 text-xs text-emerald-400 font-mono-tabular whitespace-nowrap shrink-0">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    0 Persinggungan
-                  </span>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
                 ) : (
-                  <span className="inline-flex items-center gap-1 text-xs text-rose-400 font-medium font-mono-tabular whitespace-nowrap shrink-0">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    {conflicts.length} Persinggungan
-                  </span>
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300" />
                 )}
+                <span className="font-mono-tabular">
+                  {conflicts.length === 0
+                    ? 'DRC Aman'
+                    : `${conflicts.length} Persinggungan · Perbaiki`}
+                </span>
+              </button>
+
+              {/* Tampilan PCB Popover (Solder Mask, Layer View, Silkscreen, Plat Ground) */}
+              <div className="relative" ref={appearanceMenuRef}>
                 <button
-                  onClick={onFixConflicts}
-                  disabled={routed.traces.length === 0}
-                  title="Perbaiki jalur PCB yang bersinggungan secara otomatis"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
-                    conflicts.length > 0
-                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 hover:bg-amber-500/30'
-                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                  type="button"
+                  onClick={() => setShowAppearanceMenu((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                    showAppearanceMenu
+                      ? 'bg-slate-800 border-cyan-500/50 text-cyan-200'
+                      : 'bg-slate-900 border-slate-700/80 text-slate-200 hover:bg-slate-800'
                   }`}
+                  title="Atur warna solder mask, layer tampil, silkscreen, dan plat ground"
                 >
-                  <Wand2 className="w-3.5 h-3.5" />
-                  Perbaiki Otomatis
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-white/30 shrink-0"
+                    style={{ backgroundColor: maskStyle.border }}
+                  />
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400" />
+                  Tampilan
+                  <ChevronDown className="w-3 h-3 text-slate-400" />
                 </button>
+
+                {showAppearanceMenu && (
+                  <div className="absolute right-0 mt-1.5 w-64 rounded-lg border border-slate-700/90 bg-[#0D1119] shadow-2xl p-3 space-y-3 z-30">
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                        Warna Solder Mask
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        {(['green', 'black', 'blue', 'red'] as SolderMaskColor[]).map((col) => {
+                          const label =
+                            col === 'green'
+                              ? 'Hijau'
+                              : col === 'black'
+                              ? 'Hitam'
+                              : col === 'blue'
+                              ? 'Biru'
+                              : 'Merah';
+                          return (
+                            <button
+                              key={col}
+                              type="button"
+                              onClick={() => onUpdateConfig({ solderMask: col })}
+                              className={`flex flex-col items-center gap-1 py-1.5 px-1 rounded border text-[10px] transition-colors ${
+                                config.solderMask === col
+                                  ? 'bg-slate-800 border-cyan-400 text-white font-semibold'
+                                  : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <span
+                                className="w-3.5 h-3.5 rounded-full border border-white/25"
+                                style={{ backgroundColor: MASK_PALETTE[col].border }}
+                              />
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {config.copperMode === '2-layer' && (
+                      <div className="pt-2 border-t border-slate-800/80">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                          Filter Layer Tembaga
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateConfig({ visibleLayer: 'all' })}
+                            className={`px-1.5 py-1 text-[11px] rounded border transition-colors ${
+                              config.visibleLayer === 'all'
+                                ? 'bg-slate-800 border-cyan-400 text-white font-medium'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Semua
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateConfig({ visibleLayer: 'F.Cu' })}
+                            className={`px-1.5 py-1 text-[11px] rounded border transition-colors ${
+                              config.visibleLayer === 'F.Cu'
+                                ? 'bg-orange-500/20 border-orange-400 text-orange-200 font-medium'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-orange-300'
+                            }`}
+                          >
+                            Top
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateConfig({ visibleLayer: 'B.Cu' })}
+                            className={`px-1.5 py-1 text-[11px] rounded border transition-colors ${
+                              config.visibleLayer === 'B.Cu'
+                                ? 'bg-sky-500/20 border-sky-400 text-sky-200 font-medium'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-sky-300'
+                            }`}
+                          >
+                            Bottom
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                      <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                        <span>Tampilkan Silkscreen</span>
+                        <input
+                          type="checkbox"
+                          checked={config.showSilkscreen}
+                          onChange={(e) =>
+                            onUpdateConfig({ showSilkscreen: e.target.checked })
+                          }
+                          className="rounded border-slate-700 bg-slate-900 text-cyan-500"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                        <span>Plat Ground (Copper Pour)</span>
+                        <input
+                          type="checkbox"
+                          checked={config.groundPlane}
+                          onChange={(e) =>
+                            onUpdateConfig({ groundPlane: e.target.checked })
+                          }
+                          className="rounded border-slate-700 bg-slate-900 text-sky-500"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                        <span>Hubungkan GND ke Plat</span>
+                        <input
+                          type="checkbox"
+                          checked={config.groundPlane && config.connectGndToPlane}
+                          onChange={(e) =>
+                            onUpdateConfig(
+                              e.target.checked
+                                ? { groundPlane: true, connectGndToPlane: true }
+                                : { connectGndToPlane: false }
+                            )
+                          }
+                          className="rounded border-slate-700 bg-slate-900 text-emerald-500"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
-
-              {config.copperMode === '2-layer' && (
-                <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
-                  <button
-                    onClick={() => onUpdateConfig({ visibleLayer: 'all' })}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                      config.visibleLayer === 'all'
-                        ? 'bg-slate-800 text-white font-medium'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    Semua Layer
-                  </button>
-                  <button
-                    onClick={() => onUpdateConfig({ visibleLayer: 'F.Cu' })}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                      config.visibleLayer === 'F.Cu'
-                        ? 'bg-orange-500/20 text-orange-300 font-medium'
-                        : 'text-slate-400 hover:text-orange-300'
-                    }`}
-                  >
-                    Top (F.Cu)
-                  </button>
-                  <button
-                    onClick={() => onUpdateConfig({ visibleLayer: 'B.Cu' })}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
-                      config.visibleLayer === 'B.Cu'
-                        ? 'bg-sky-500/20 text-sky-300 font-medium'
-                        : 'text-slate-400 hover:text-sky-300'
-                    }`}
-                  >
-                    Bottom (B.Cu)
-                  </button>
-                </div>
-              )}
-
-              <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5">
-                {(['green', 'black', 'blue', 'red'] as SolderMaskColor[]).map((col) => (
-                  <button
-                    key={col}
-                    onClick={() => onUpdateConfig({ solderMask: col })}
-                    title={`Solder mask ${col}`}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 capitalize ${
-                      config.solderMask === col
-                        ? 'bg-slate-800 text-white font-medium'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {col === 'green'
-                      ? 'Hijau'
-                      : col === 'black'
-                      ? 'Hitam'
-                      : col === 'blue'
-                      ? 'Biru'
-                      : 'Merah'}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                onClick={() => onUpdateConfig({ showSilkscreen: !config.showSilkscreen })}
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  config.showSilkscreen
-                    ? 'bg-slate-800 border-slate-700 text-slate-100'
-                    : 'bg-slate-900 border-slate-800 text-slate-400'
-                }`}
-              >
-                Silkscreen
-              </button>
-
-              <button
-                onClick={() => onUpdateConfig({ groundPlane: !config.groundPlane })}
-                title="Tambahkan / sembunyikan plat ground (copper pour) di sekeliling PCB"
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  config.groundPlane
-                    ? 'bg-sky-500/15 border-sky-500/45 text-sky-300 font-medium'
-                    : 'bg-slate-900 border-slate-800 text-slate-400'
-                }`}
-              >
-                Plat Ground
-              </button>
-
-              <button
-                onClick={() =>
-                  onUpdateConfig(
-                    config.groundPlane && config.connectGndToPlane
-                      ? { connectGndToPlane: false }
-                      : { groundPlane: true, connectGndToPlane: true }
-                  )
-                }
-                title="Hubungkan otomatis semua port, pinout & GPIO berlambang GND langsung ke plat ground"
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  config.groundPlane && config.connectGndToPlane
-                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 font-medium'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                GND ke Plat
-              </button>
 
               {onRunAiRouteValidate && (
                 <button
                   onClick={onRunAiRouteValidate}
                   disabled={isValidatingAi || routed.placed.length === 0}
-                  title="Evaluasi dan optimasi routing PCB menggunakan Gemini AI"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border bg-indigo-500/15 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                  title="Evaluasi dan optimasi routing PCB menggunakan AI"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border bg-indigo-500/15 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
                 >
                   {isValidatingAi ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1237,7 +1250,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   onClick={onToggleSim}
                   disabled={routed.placed.length === 0}
                   title="Aktifkan simulasi aliran arus & tegangan langsung di papan PCB"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
                     simActive
                       ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
                       : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
@@ -1245,78 +1258,6 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                 >
                   <Zap className={`w-3.5 h-3.5 ${simActive ? 'text-amber-300' : ''}`} />
                   {simActive ? 'Simulasi: ON' : 'Simulasi: OFF'}
-                </button>
-              )}
-
-              {selectedUid && (() => {
-                const selectedCompObj = routed.placed.find((c) => c.uid === selectedUid);
-                const isLocked = Boolean(selectedCompObj?.locked);
-                return (
-                  <>
-                    <button
-                      onClick={() => onToggleLockComponent?.(selectedUid)}
-                      title={
-                        isLocked
-                          ? 'Buka kunci posisi komponen agar bisa digeser (L)'
-                          : 'Kunci posisi komponen agar tidak bergeser saat edit atau Susun Otomatis (L)'
-                      }
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                        isLocked
-                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
-                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-amber-200'
-                      }`}
-                    >
-                      {isLocked ? (
-                        <Lock className="w-3.5 h-3.5" />
-                      ) : (
-                        <Unlock className="w-3.5 h-3.5" />
-                      )}
-                      {isLocked ? 'Terkunci' : 'Kunci'}
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (selectedCompObj) openCompTagEditor(selectedCompObj);
-                      }}
-                      title="Tag nilai atau teks pada komponen terpilih (contoh: 10kΩ, 470µF, LED Power)"
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Tag className="w-3.5 h-3.5" />
-                      Tag Nilai
-                    </button>
-                    <button
-                      onClick={() => onRotateComponent(selectedUid)}
-                      disabled={isLocked}
-                      title={
-                        isLocked
-                          ? 'Komponen sedang terkunci — buka kunci untuk memutar'
-                          : 'Putar komponen 90°'
-                      }
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      Putar 90°
-                    </button>
-                  </>
-                );
-              })()}
-
-              {selectedTextId && (
-                <button
-                  onClick={() => onDeleteBoardText?.(selectedTextId)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Hapus Teks
-                </button>
-              )}
-
-              {selectedTraceId && (
-                <button
-                  onClick={() => onDeleteTrace(selectedTraceId)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Hapus Jalur
                 </button>
               )}
             </>
@@ -1354,14 +1295,14 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Cetak Bersamaan (2 Layer)
+                    2 Layer
                   </button>
                 </div>
               )}
 
               <button
                 onClick={() => onUpdateConfig({ mirrorToner: !config.mirrorToner })}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   config.mirrorToner
                     ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300'
                     : 'bg-slate-900 border-slate-700 text-slate-300'
@@ -1372,7 +1313,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
               </button>
               <button
                 onClick={() => onUpdateConfig({ showDrillGuides: !config.showDrillGuides })}
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   config.showDrillGuides
                     ? 'bg-slate-800 border-slate-700 text-slate-100'
                     : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -1383,7 +1324,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
               <button
                 onClick={() => onUpdateConfig({ groundPlane: !config.groundPlane })}
                 title="Sertakan plat ground (copper pour) pada hasil cetak toner"
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   config.groundPlane
                     ? 'bg-sky-500/15 border-sky-500/45 text-sky-300 font-medium'
                     : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -1400,7 +1341,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   )
                 }
                 title="Hubungkan otomatis semua port, pinout & GPIO berlambang GND langsung ke plat ground"
-                className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   config.groundPlane && config.connectGndToPlane
                     ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 font-medium'
                     : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -1410,21 +1351,21 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
               </button>
               <button
                 onClick={handleDownloadTonerSvg}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 SVG 1:1
               </button>
               <button
                 onClick={handleDownloadTonerPng}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 PNG 600DPI
               </button>
               <button
                 onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors whitespace-nowrap shrink-0"
               >
                 <Printer className="w-3.5 h-3.5" />
                 Cetak 1:1
@@ -1436,65 +1377,307 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
             <>
               <button
                 onClick={handleDownloadWiringSvg}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 Unduh Layout SVG
               </button>
               <button
                 onClick={handleDownloadWiringPng}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 Unduh PNG
               </button>
             </>
           )}
-
-          {/* Zoom & Pan controls */}
-          <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md p-0.5 ml-1">
-            <button
-              onClick={() => setIsPanMode((p) => !p)}
-              className={`p-1 rounded transition-colors ${
-                isPanMode || isSpacePressed
-                  ? 'bg-cyan-500/20 text-cyan-300'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title="Geser Kanvas (atau tahan Space / klik tengah)"
-            >
-              <Hand className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={handleZoomOut}
-              className="p-1 text-slate-400 hover:text-white rounded"
-              title="Zoom Out (-)"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={handleResetView}
-              className="px-1.5 text-xs font-mono-tabular text-slate-300 hover:text-cyan-300 rounded"
-              title="Klik untuk reset ke 100%"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              onClick={handleZoomIn}
-              className="p-1 text-slate-400 hover:text-white rounded"
-              title="Zoom In (+)"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={handleFitToView}
-              className="p-1 text-slate-400 hover:text-white rounded"
-              title="Sesuaikan Layar (Fit to View)"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
         </div>
       </div>
+
+      {/* Tier 2 CAD Tool & Contextual Selection Strip (PCB Design Mode) */}
+      {mode === 'pcb' && (
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 border-b border-slate-800/80 bg-[#0A0E15]">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Core Drawing & Edit Tools */}
+            <div className="flex items-center gap-0.5 bg-slate-900 border border-slate-800 rounded-md p-0.5">
+              <button
+                onClick={() => onChangeToolMode('select')}
+                title="Pilih & geser komponen atau jalur"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                  toolMode === 'select'
+                    ? 'bg-slate-800 text-white font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <MousePointer className="w-3.5 h-3.5" />
+                Pilih
+              </button>
+              <button
+                onClick={() => onChangeToolMode('draw')}
+                title="Draw Lines: gambar jalur PCB secara manual"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                  toolMode === 'draw'
+                    ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                Draw Lines
+              </button>
+              <button
+                onClick={() => onChangeToolMode('edit')}
+                title="Edit Jalur: geser titik atau tambah belokan jalur"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                  toolMode === 'edit'
+                    ? 'bg-amber-500/20 text-amber-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Spline className="w-3.5 h-3.5" />
+                Edit Jalur
+              </button>
+              <button
+                onClick={() => onChangeToolMode('text')}
+                title="Input Teks & Tag Komponen (Shortcut: T) — klik komponen untuk tag nilai atau klik papan untuk teks silkscreen"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                  toolMode === 'text'
+                    ? 'bg-emerald-500/20 text-emerald-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Type className="w-3.5 h-3.5" />
+                Teks / Tag
+              </button>
+              <button
+                onClick={() => onChangeToolMode('delete')}
+                title="Hapus Jalur / Teks: klik jalur atau teks PCB untuk menghapus"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                  toolMode === 'delete'
+                    ? 'bg-rose-500/20 text-rose-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                Hapus
+              </button>
+            </div>
+
+            {/* Draw Layer Picker (2-layer mode when Draw Lines active) */}
+            {toolMode === 'draw' && config.copperMode === '2-layer' && (
+              <div className="flex items-center gap-0.5 bg-slate-900 border border-slate-800 rounded-md p-0.5">
+                <button
+                  onClick={() => onChangeDrawLayer('F.Cu')}
+                  className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                    drawLayer === 'F.Cu'
+                      ? 'bg-orange-500/20 text-orange-300 font-medium'
+                      : 'text-slate-400 hover:text-orange-300'
+                  }`}
+                >
+                  Top
+                </button>
+                <button
+                  onClick={() => onChangeDrawLayer('B.Cu')}
+                  className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
+                    drawLayer === 'B.Cu'
+                      ? 'bg-sky-500/20 text-sky-300 font-medium'
+                      : 'text-slate-400 hover:text-sky-300'
+                  }`}
+                >
+                  Bottom
+                </button>
+              </div>
+            )}
+
+            {/* Draw Trace Width Quick Config (when Draw Lines active) */}
+            {toolMode === 'draw' && (() => {
+              const isPowerDraw =
+                drawingNet?.netType === 'power_12v' ||
+                drawingNet?.netType === 'power_5v' ||
+                drawingNet?.netType === 'power_3v3' ||
+                drawingNet?.netType === 'gnd';
+              const currentDrawW = isPowerDraw
+                ? (config.powerTraceWidthMm ?? Math.max(config.traceWidthMm, 0.8))
+                : config.traceWidthMm;
+              const updateDrawW = (nextVal: number) => {
+                const clamped = Number(Math.max(0.15, Math.min(5.0, nextVal)).toFixed(2));
+                onUpdateConfig(
+                  isPowerDraw ? { powerTraceWidthMm: clamped } : { traceWidthMm: clamped }
+                );
+              };
+              return (
+                <div
+                  className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md px-1.5 py-0.5"
+                  title={
+                    isPowerDraw
+                      ? 'Ketebalan jalur daya/GND yang sedang digambar (mm)'
+                      : 'Ketebalan jalur yang akan digambar (mm)'
+                  }
+                >
+                  <span className="text-[11px] text-slate-400">Tebal:</span>
+                  <button
+                    type="button"
+                    onClick={() => updateDrawW(currentDrawW - 0.1)}
+                    className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-slate-800"
+                    title="Perkecil ketebalan jalur (-0.1 mm)"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <span className="text-[11px] font-mono-tabular text-cyan-300 min-w-[44px] text-center">
+                    {currentDrawW.toFixed(2)}mm
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateDrawW(currentDrawW + 0.1)}
+                    className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-slate-800"
+                    title="Perbesar ketebalan jalur (+0.1 mm)"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* Active Polyline Confirm / Cancel Buttons */}
+            {toolMode === 'draw' && drawingPoints.length > 0 && (
+              <div className="flex items-center gap-1">
+                {drawingPoints.length >= 2 && (
+                  <button
+                    onClick={() => finishDrawing(drawingPoints)}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Selesai
+                  </button>
+                )}
+                <button
+                  onClick={cancelDrawing}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded bg-slate-800 border border-slate-700 text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Batal
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Contextual Selection Actions */}
+          {(selectedUid || selectedTextId || selectedTraceId) && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {selectedUid && (() => {
+                const selectedCompObj = routed.placed.find((c) => c.uid === selectedUid);
+                const isLocked = Boolean(selectedCompObj?.locked);
+                return (
+                  <>
+                    <button
+                      onClick={() => onToggleLockComponent?.(selectedUid)}
+                      title={
+                        isLocked
+                          ? 'Buka kunci posisi komponen agar bisa digeser (L)'
+                          : 'Kunci posisi komponen agar tidak bergeser saat edit atau Susun Otomatis (L)'
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        isLocked
+                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-amber-200'
+                      }`}
+                    >
+                      {isLocked ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <Unlock className="w-3.5 h-3.5" />
+                      )}
+                      {isLocked ? 'Terkunci' : 'Kunci'}
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (selectedCompObj) openCompTagEditor(selectedCompObj);
+                      }}
+                      title="Tag nilai atau teks pada komponen terpilih (contoh: 10kΩ, 470µF, LED Power)"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Tag className="w-3.5 h-3.5" />
+                      Tag Nilai
+                    </button>
+                    <button
+                      onClick={() => onRotateComponent(selectedUid)}
+                      disabled={isLocked}
+                      title={
+                        isLocked
+                          ? 'Komponen sedang terkunci — buka kunci untuk memutar'
+                          : 'Putar komponen 90°'
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      Putar 90°
+                    </button>
+                  </>
+                );
+              })()}
+
+              {selectedTextId && (
+                <button
+                  onClick={() => onDeleteBoardText?.(selectedTextId)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus Teks
+                </button>
+              )}
+
+              {selectedTraceId && (() => {
+                const selTrace = routed.traces.find((t) => t.id === selectedTraceId);
+                return (
+                  <>
+                    {selTrace && (
+                      <div
+                        className="flex items-center gap-1 bg-slate-900 border border-cyan-500/40 rounded-md px-1.5 py-0.5"
+                        title="Ubah ketebalan jalur terpilih (mm)"
+                      >
+                        <span className="text-[11px] text-slate-400">Tebal:</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateTrace(selTrace.id, {
+                              widthMm: Number(Math.max(0.15, selTrace.widthMm - 0.1).toFixed(2)),
+                            })
+                          }
+                          className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-slate-800"
+                          title="Perkecil ketebalan jalur (-0.1 mm)"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <span className="text-[11px] font-mono-tabular text-cyan-300 min-w-[44px] text-center">
+                          {selTrace.widthMm.toFixed(2)}mm
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateTrace(selTrace.id, {
+                              widthMm: Number(Math.min(5.0, selTrace.widthMm + 0.1).toFixed(2)),
+                            })
+                          }
+                          className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-slate-800"
+                          title="Perbesar ketebalan jalur (+0.1 mm)"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      onClick={() => onDeleteTrace(selectedTraceId)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Hapus Jalur
+                    </button>
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Pinned Viewport Wrapper (keeps floating Zoom HUD & Legends stationary during scroll/zoom) */}
       <div
@@ -3480,7 +3663,16 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                   })()}
 
                 {/* Live Draw Lines Preview & Snap Ring */}
-                {mode === 'pcb' && toolMode === 'draw' && (
+                {mode === 'pcb' && toolMode === 'draw' && (() => {
+                  const isDrawingPower =
+                    drawingNet?.netType === 'power_12v' ||
+                    drawingNet?.netType === 'power_5v' ||
+                    drawingNet?.netType === 'power_3v3' ||
+                    drawingNet?.netType === 'gnd';
+                  const activeDrawWidth = isDrawingPower
+                    ? (config.powerTraceWidthMm ?? Math.max(config.traceWidthMm, 0.8))
+                    : config.traceWidthMm;
+                  return (
                   <g className="no-print" pointerEvents="none">
                     {drawingPoints.length > 0 && (
                       <>
@@ -3494,7 +3686,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                               ? '#f97316'
                               : '#38bdf8'
                           }
-                          strokeWidth={config.traceWidthMm}
+                          strokeWidth={activeDrawWidth}
                           strokeLinecap="round"
                           strokeLinejoin="round"
                         />
@@ -3509,7 +3701,7 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                                 ? '#fb923c'
                                 : '#67e8f9'
                             }
-                            strokeWidth={config.traceWidthMm}
+                            strokeWidth={activeDrawWidth}
                             strokeDasharray="1.2 0.8"
                             strokeLinecap="round"
                           />
@@ -3553,7 +3745,8 @@ export const PcbCanvas: React.FC<PcbCanvasProps> = ({
                       </g>
                     )}
                   </g>
-                )}
+                  );
+                })()}
 
                 {/* Live DRC Trace & Hole Conflict Markers */}
                 {mode === 'pcb' &&

@@ -56,6 +56,7 @@ service cloud.firestore {
           'visibleLayer',
           'printLayerMode',
           'traceWidthMm',
+          'powerTraceWidthMm',
           'solderMask',
           'mirrorToner',
           'showDrillGuides',
@@ -71,6 +72,7 @@ service cloud.firestore {
         && cfg.visibleLayer is string && cfg.visibleLayer.size() <= 20 && cfg.visibleLayer in ['all', 'F.Cu', 'B.Cu']
         && cfg.printLayerMode is string && cfg.printLayerMode.size() <= 20 && cfg.printLayerMode in ['bottom', 'top', 'both']
         && (cfg.traceWidthMm is int || cfg.traceWidthMm is float) && cfg.traceWidthMm >= 0.1 && cfg.traceWidthMm <= 5.0
+        && (!('powerTraceWidthMm' in cfg) || ((cfg.powerTraceWidthMm is int || cfg.powerTraceWidthMm is float) && cfg.powerTraceWidthMm >= 0.1 && cfg.powerTraceWidthMm <= 5.0))
         && cfg.solderMask is string && cfg.solderMask.size() <= 20 && cfg.solderMask in ['green', 'black', 'blue', 'red']
         && cfg.mirrorToner is bool
         && cfg.showDrillGuides is bool

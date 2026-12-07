@@ -154,6 +154,11 @@ export interface PointMm {
   y: number;
 }
 
+export interface TracePinAnchor {
+  uid: string;
+  pinId: string;
+}
+
 export interface TraceSegment {
   id: string;
   netName: string;
@@ -161,6 +166,8 @@ export interface TraceSegment {
   layer: 'F.Cu' | 'B.Cu';
   widthMm: number;
   points: PointMm[];
+  startAnchor?: TracePinAnchor;
+  endAnchor?: TracePinAnchor;
 }
 
 export interface ViaPoint {
@@ -210,6 +217,7 @@ export interface BoardConfig {
   visibleLayer: LayerViewFilter;
   printLayerMode: PrintLayerMode;
   traceWidthMm: number;
+  powerTraceWidthMm?: number;
   solderMask: SolderMaskColor;
   mirrorToner: boolean;
   showDrillGuides: boolean;

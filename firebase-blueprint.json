@@ -24,7 +24,7 @@
         },
         "config": {
           "type": "object",
-          "description": "PCB board configuration map (dimensions, copperMode, groundPlane, connectGndToPlane, etc.)"
+          "description": "PCB board configuration map (dimensions, copperMode, traceWidthMm, powerTraceWidthMm, groundPlane, connectGndToPlane, etc.)"
         },
         "placed": {
           "type": "array",

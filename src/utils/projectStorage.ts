@@ -100,7 +100,10 @@ function normalizeBoardConfig(cfg: BoardConfig, fallbackName: string): BoardConf
     copperMode,
     visibleLayer,
     printLayerMode,
-    traceWidthMm: clamp(cfg.traceWidthMm, 0.1, 5.0, 0.6),
+    traceWidthMm: clamp(cfg.traceWidthMm, 0.15, 5.0, 0.6),
+    ...(typeof cfg.powerTraceWidthMm === 'number' && Number.isFinite(cfg.powerTraceWidthMm)
+      ? { powerTraceWidthMm: clamp(cfg.powerTraceWidthMm, 0.15, 5.0, 0.8) }
+      : {}),
     solderMask,
     mirrorToner: Boolean(cfg.mirrorToner),
     showDrillGuides: Boolean(cfg.showDrillGuides),

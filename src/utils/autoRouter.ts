@@ -13,6 +13,7 @@ import {
   PointMm,
   RoutedBoard,
   TraceConflict,
+  TracePinAnchor,
   TraceSegment,
   ViaPoint,
 } from '../types/pcb';
@@ -643,7 +644,8 @@ export function routePcb(placed: PlacedComponent[], config: BoardConfig): Routed
       conn.netType === 'power_5v' ||
       conn.netType === 'power_3v3' ||
       conn.netType === 'gnd';
-    const traceWidth = isPower ? Math.max(config.traceWidthMm, 0.8) : config.traceWidthMm;
+    const powerWidth = config.powerTraceWidthMm ?? Math.max(config.traceWidthMm, 0.8);
+    const traceWidth = isPower ? powerWidth : config.traceWidthMm;
     const cands = buildRouteCandidates(p1, p2, idx, config.widthMm, config.heightMm);
 
     const tryLayer = (layer: 'F.Cu' | 'B.Cu') => {
@@ -2250,4 +2252,163 @@ export function reRouteTracesAroundObstacles(
 
   return routedTargets;
 }
+
+function roundMm2(v: number): number {
+  return Number(v.toFixed(2));
+}
+
+function findPinAnchorNearPoint(
+  pt: PointMm,
+  components: PlacedComponent[],
+  maxDistMm = 0.65
+): TracePinAnchor | undefined {
+  let bestDist = maxDistMm;
+  let best: TracePinAnchor | undefined;
+  for (const comp of components) {
+    const def = resolveComponentDef(comp);
+    if (!def) continue;
+    for (const pin of def.pins) {
+      const pos = getPinWorldPos(comp, pin);
+      const d = Math.hypot(pt.x - pos.x, pt.y - pos.y);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = { uid: comp.uid, pinId: pin.id };
+      }
+    }
+  }
+  return best;
+}
+
+function resolveAnchoredPinPos(
+  anchor: TracePinAnchor | undefined,
+  compMap: Map<string, PlacedComponent>
+): PointMm | null {
+  if (!anchor) return null;
+  const comp = compMap.get(anchor.uid);
+  if (!comp) return null;
+  const def = resolveComponentDef(comp);
+  if (!def) return null;
+  const pin = def.pins.find((p) => p.id === anchor.pinId);
+  if (!pin) return null;
+  const pos = getPinWorldPos(comp, pin);
+  return { x: roundMm2(pos.x), y: roundMm2(pos.y) };
+}
+
+export function syncCustomTracesAfterComponentChange(
+  traces: TraceSegment[],
+  prevPlaced: PlacedComponent[],
+  nextPlaced: PlacedComponent[]
+): TraceSegment[] {
+  if (traces.length === 0) return traces;
+
+  const prevMap = new Map(prevPlaced.map((c) => [c.uid, c]));
+  const nextMap = new Map(nextPlaced.map((c) => [c.uid, c]));
+  let anyTraceChanged = false;
+
+  const updated = traces.map((tr) => {
+    if (tr.points.length < 2) return tr;
+
+    let startAnchor = tr.startAnchor;
+    let endAnchor = tr.endAnchor;
+
+    if (!startAnchor) {
+      startAnchor = findPinAnchorNearPoint(tr.points[0], prevPlaced);
+    }
+    if (!endAnchor) {
+      endAnchor = findPinAnchorNearPoint(tr.points[tr.points.length - 1], prevPlaced);
+    }
+
+    // Clear anchors referencing deleted components or removed configurable pins
+    const validStartPos = resolveAnchoredPinPos(startAnchor, nextMap);
+    if (startAnchor && !validStartPos) {
+      startAnchor = undefined;
+    }
+    const validEndPos = resolveAnchoredPinPos(endAnchor, nextMap);
+    if (endAnchor && !validEndPos) {
+      endAnchor = undefined;
+    }
+
+    let nextPoints = tr.points;
+    let ptsChanged = false;
+
+    // If both endpoints belong to the same rigidly translated component (same rotation & pin count),
+    // shift all vertices uniformly so intermediate bends keep their exact shape.
+    if (
+      startAnchor &&
+      endAnchor &&
+      startAnchor.uid === endAnchor.uid
+    ) {
+      const prevComp = prevMap.get(startAnchor.uid);
+      const nextComp = nextMap.get(startAnchor.uid);
+      if (
+        prevComp &&
+        nextComp &&
+        prevComp.rotation === nextComp.rotation &&
+        prevComp.customPinCount === nextComp.customPinCount
+      ) {
+        const dx = nextComp.xMm - prevComp.xMm;
+        const dy = nextComp.yMm - prevComp.yMm;
+        if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+          nextPoints = tr.points.map((pt) => ({
+            x: roundMm2(pt.x + dx),
+            y: roundMm2(pt.y + dy),
+          }));
+          ptsChanged = true;
+        }
+      }
+    }
+
+    if (!ptsChanged) {
+      const lastIdx = tr.points.length - 1;
+      const startDiffers =
+        validStartPos !== null &&
+        (Math.abs(tr.points[0].x - validStartPos.x) > 0.005 ||
+          Math.abs(tr.points[0].y - validStartPos.y) > 0.005);
+      const endDiffers =
+        validEndPos !== null &&
+        (Math.abs(tr.points[lastIdx].x - validEndPos.x) > 0.005 ||
+          Math.abs(tr.points[lastIdx].y - validEndPos.y) > 0.005);
+
+      if (startDiffers || endDiffers) {
+        nextPoints = tr.points.map((pt, idx) => {
+          if (idx === 0 && startDiffers && validStartPos) return validStartPos;
+          if (idx === lastIdx && endDiffers && validEndPos) return validEndPos;
+          return pt;
+        });
+        ptsChanged = true;
+      }
+    }
+
+    const startAnchorChanged =
+      (startAnchor?.uid !== tr.startAnchor?.uid) ||
+      (startAnchor?.pinId !== tr.startAnchor?.pinId);
+    const endAnchorChanged =
+      (endAnchor?.uid !== tr.endAnchor?.uid) ||
+      (endAnchor?.pinId !== tr.endAnchor?.pinId);
+
+    if (!ptsChanged && !startAnchorChanged && !endAnchorChanged) {
+      return tr;
+    }
+
+    anyTraceChanged = true;
+    const nextTrace: TraceSegment = {
+      ...tr,
+      points: nextPoints,
+    };
+    if (startAnchor) {
+      nextTrace.startAnchor = startAnchor;
+    } else {
+      delete nextTrace.startAnchor;
+    }
+    if (endAnchor) {
+      nextTrace.endAnchor = endAnchor;
+    } else {
+      delete nextTrace.endAnchor;
+    }
+    return nextTrace;
+  });
+
+  return anyTraceChanged ? updated : traces;
+}
+
 
